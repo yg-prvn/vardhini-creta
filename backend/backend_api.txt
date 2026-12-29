@@ -1,0 +1,2761 @@
+/**
+ * ============================================================================
+ * VARDHINI CRETA - BUSINESS MANAGEMENT & CRM BACKEND API
+ * Platform: Google Apps Script (V8 Runtime)
+ * Database: Google Sheets (5 primary tables + payment_transactions + auth_sessions)
+ * Storage:  Google Drive (Vardhini_Creta / Clients | Products | Users)
+ * ============================================================================
+ *
+ * DEPLOYMENT INSTRUCTIONS:
+ * 1. Create a Google Sheet for Vardhini Creta and copy its Spreadsheet ID.
+ * 2. Create a Google Drive root folder named "Vardhini_Creta" (or let setup() create it).
+ * 3. Paste the Spreadsheet ID (and optional Folder IDs) into CONFIG below.
+ * 4. Run the function `setupInitialEnvironment()` ONCE from the Apps Script editor
+ *    to create all sheets, exact column headers, Drive folders, and the initial Admin user.
+ *    (Check Execution Log for the generated initial Admin username/password if not customized.)
+ * 5. Click Deploy -> New deployment -> Web app:
+ *    - Execute as: Me
+ *    - Who has access: Anyone
+ * 6. Copy the Web App URL into your frontend `.env` as `VITE_API_BASE_URL`.
+ *
+ * NOTE ON CORS:
+ * React sends POST requests with `Content-Type: text/plain;charset=utf-8` and a JSON string body
+ * so browsers avoid preflight OPTIONS requests (which Google Apps Script does not support).
+ * ============================================================================
+ */
+
+/* ============================
+ * 1. CONFIGURATION CONSTANTS
+ * ============================ */
+const CONFIG = {
+  APP_NAME: 'Vardhini Creta',
+  API_VERSION: '1.0.0',
+
+  // Replace with your Google Spreadsheet ID
+  SPREADSHEET_ID: 'YOUR_SPREADSHEET_ID',
+
+  // Optional: Replace with Google Drive Folder IDs (leave blank to auto-create inside root folder)
+  DRIVE_ROOT_FOLDER_ID: '',
+  DRIVE_CLIENTS_FOLDER_ID: '',
+  DRIVE_PRODUCTS_FOLDER_ID: '',
+  DRIVE_USERS_FOLDER_ID: '',
+
+  // Security & Session settings
+  SESSION_TTL_HOURS: 24,
+  PASSWORD_ITERATIONS: 1000,
+  LOCK_TIMEOUT_MS: 20000,
+  MAX_IMAGE_BYTES: 2 * 1024 * 1024, // 2 MB decoded image limit
+  ALLOWED_IMAGE_TYPES: ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'],
+
+  // Default seeded Admin (only created if users table is empty during setupInitialEnvironment)
+  INITIAL_ADMIN: {
+    name: 'Vardhini Admin',
+    email: 'admin@vardhinicreta.com',
+    mobile_number: '9999999999',
+    username: 'admin',
+    password: 'Admin@123' // CHANGE IMMEDIATELY after first login
+  },
+
+  // Sheet names
+  SHEETS: {
+    CLIENTS: 'client_details',
+    PRODUCTS: 'product_details',
+    ORDERS: 'order_details',
+    ORDER_ITEMS: 'order_items',
+    USERS: 'users',
+    PAYMENTS: 'payment_transactions',
+    SESSIONS: 'auth_sessions'
+  },
+
+  // Exact schema definitions (DO NOT reorder specified primary table columns)
+  SCHEMAS: {
+    client_details: [
+      'client_id', 'shop_name', 'owner_name', 'mobile_number', 'alternate_number',
+      'email', 'address', 'area', 'city', 'pincode', 'google_map_link',
+      'shop_image', 'owner_image', 'total_amount', 'advance_paid', 'pending_amount',
+      'payment_status', 'registration_date', 'notes', 'status', 'created_at', 'updated_at'
+    ],
+    product_details: [
+      'product_id', 'product_name', 'product_code', 'category', 'brand_name',
+      'description', 'unit', 'purchase_price', 'selling_price', 'mrp',
+      'stock_quantity', 'minimum_stock', 'product_image', 'barcode',
+      'status', 'created_at', 'updated_at'
+    ],
+    order_details: [
+      'order_id', 'order_number', 'client_id', 'order_date', 'subtotal',
+      'discount_amount', 'tax_amount', 'grand_total', 'advance_paid', 'pending_amount',
+      'payment_status', 'order_status', 'delivery_address', 'delivery_date',
+      'notes', 'created_at', 'updated_at'
+    ],
+    order_items: [
+      'order_item_id', 'order_id', 'product_id', 'quantity',
+      'unit_price', 'discount', 'total_price'
+    ],
+    users: [
+      'user_id', 'name', 'email', 'mobile_number', 'username', 'password',
+      'profile_image', 'role', 'status', 'last_login', 'created_at', 'updated_at'
+    ],
+    payment_transactions: [
+      'payment_id', 'order_id', 'client_id', 'payment_date', 'amount',
+      'payment_method', 'transaction_reference', 'notes', 'created_by', 'created_at'
+    ],
+    auth_sessions: [
+      'session_id', 'token_hash', 'user_id', 'role',
+      'created_at', 'expires_at', 'last_seen_at', 'is_active'
+    ]
+  },
+
+  // Order & payment enumerations
+  PAYMENT_STATUSES: ['Paid', 'Partial', 'Pending'],
+  ORDER_STATUSES: ['Pending', 'Confirmed', 'Delivered', 'Cancelled'],
+  PAYMENT_METHODS: ['Cash', 'UPI', 'Bank Transfer', 'Other'],
+  ROLES: ['Admin', 'Manager', 'Staff']
+};
+
+/* ============================
+ * 2. ERROR & RESPONSE HELPERS
+ * ============================ */
+class ApiError extends Error {
+  constructor(message, errorCode, details) {
+    super(message);
+    this.errorCode = errorCode || 'SERVER_ERROR';
+    this.details = details || null;
+  }
+}
+
+function jsonResponse(payload) {
+  return ContentService
+    .createTextOutput(JSON.stringify(payload))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+function ok(message, data) {
+  return {
+    success: true,
+    message: message || 'Success',
+    data: data === undefined ? null : data
+  };
+}
+
+function fail(message, errorCode, details) {
+  const res = {
+    success: false,
+    message: message || 'An unexpected error occurred',
+    error_code: errorCode || 'SERVER_ERROR'
+  };
+  if (details !== undefined && details !== null) {
+    res.details = details;
+  }
+  return res;
+}
+
+/* ============================
+ * 3. ENTRY POINTS (GET / POST)
+ * ============================ */
+function doGet(e) {
+  try {
+    const params = (e && e.parameter) ? e.parameter : {};
+    const action = String(params.action || 'system.healthCheck').trim();
+    const token = params.token ? String(params.token).trim() : '';
+    let data = {};
+    if (params.data) {
+      try {
+        data = JSON.parse(params.data);
+      } catch (parseErr) {
+        throw new ApiError('Invalid JSON in query parameter "data"', 'INVALID_JSON');
+      }
+    } else {
+      // Allow flat query params for simple GET calls (e.g., ?action=client.getById&client_id=1001)
+      Object.keys(params).forEach(function (k) {
+        if (k !== 'action' && k !== 'token' && k !== 'data') {
+          data[k] = params[k];
+        }
+      });
+    }
+    const result = routeRequest({ action: action, token: token, data: data });
+    return jsonResponse(result);
+  } catch (err) {
+    if (err instanceof ApiError) {
+      return jsonResponse(fail(err.message, err.errorCode, err.details));
+    }
+    console.error('doGet error:', err);
+    return jsonResponse(fail('Internal server error. Please try again.', 'SERVER_ERROR'));
+  }
+}
+
+function doPost(e) {
+  try {
+    if (!e || !e.postData || !e.postData.contents) {
+      throw new ApiError('Empty request body', 'INVALID_REQUEST');
+    }
+    let body;
+    try {
+      body = JSON.parse(e.postData.contents);
+    } catch (parseErr) {
+      throw new ApiError('Request body must be valid JSON', 'INVALID_JSON');
+    }
+    if (!body || typeof body !== 'object') {
+      throw new ApiError('Invalid request payload', 'INVALID_REQUEST');
+    }
+    const result = routeRequest({
+      action: String(body.action || '').trim(),
+      token: body.token ? String(body.token).trim() : '',
+      data: (body.data && typeof body.data === 'object') ? body.data : {}
+    });
+    return jsonResponse(result);
+  } catch (err) {
+    if (err instanceof ApiError) {
+      return jsonResponse(fail(err.message, err.errorCode, err.details));
+    }
+    console.error('doPost error:', err);
+    return jsonResponse(fail('Internal server error. Please try again.', 'SERVER_ERROR'));
+  }
+}
+
+/* ============================
+ * 4. CENTRAL API ROUTER & RBAC
+ * ============================ */
+const PUBLIC_ACTIONS = ['system.healthCheck', 'auth.login'];
+
+const ROLE_PERMISSIONS = {
+  'system.healthCheck': ['Admin', 'Manager', 'Staff'],
+  'auth.login': ['Admin', 'Manager', 'Staff'],
+  'auth.logout': ['Admin', 'Manager', 'Staff'],
+  'auth.validateSession': ['Admin', 'Manager', 'Staff'],
+
+  'client.create': ['Admin', 'Manager', 'Staff'],
+  'client.update': ['Admin', 'Manager', 'Staff'],
+  'client.delete': ['Admin', 'Manager'],
+  'client.getAll': ['Admin', 'Manager', 'Staff'],
+  'client.getById': ['Admin', 'Manager', 'Staff'],
+  'client.search': ['Admin', 'Manager', 'Staff'],
+
+  'product.create': ['Admin', 'Manager'],
+  'product.update': ['Admin', 'Manager'],
+  'product.delete': ['Admin', 'Manager'],
+  'product.getAll': ['Admin', 'Manager', 'Staff'],
+  'product.getById': ['Admin', 'Manager', 'Staff'],
+  'product.search': ['Admin', 'Manager', 'Staff'],
+
+  'order.create': ['Admin', 'Manager', 'Staff'],
+  'order.update': ['Admin', 'Manager', 'Staff'],
+  'order.delete': ['Admin', 'Manager'],
+  'order.getAll': ['Admin', 'Manager', 'Staff'],
+  'order.getById': ['Admin', 'Manager', 'Staff'],
+  'order.getByClient': ['Admin', 'Manager', 'Staff'],
+  'order.getByProduct': ['Admin', 'Manager', 'Staff'],
+
+  'orderItem.create': ['Admin', 'Manager'],
+  'orderItem.update': ['Admin', 'Manager'],
+  'orderItem.delete': ['Admin', 'Manager'],
+  'orderItem.getAll': ['Admin', 'Manager', 'Staff'],
+  'orderItem.getByOrder': ['Admin', 'Manager', 'Staff'],
+
+  'payment.create': ['Admin', 'Manager', 'Staff'],
+  'payment.delete': ['Admin'],
+  'payment.getAll': ['Admin', 'Manager', 'Staff'],
+  'payment.getByClient': ['Admin', 'Manager', 'Staff'],
+  'payment.getByOrder': ['Admin', 'Manager', 'Staff'],
+
+  'user.create': ['Admin', 'Manager'],
+  'user.update': ['Admin', 'Manager'],
+  'user.delete': ['Admin'],
+  'user.resetPassword': ['Admin', 'Manager'],
+  'user.getAll': ['Admin', 'Manager'],
+  'user.getById': ['Admin', 'Manager', 'Staff'],
+
+  'dashboard.getSummary': ['Admin', 'Manager', 'Staff'],
+  'dashboard.getMonthlyAnalytics': ['Admin', 'Manager'],
+  'dashboard.getAreaAnalytics': ['Admin', 'Manager'],
+
+  'image.upload': ['Admin', 'Manager', 'Staff'],
+  'image.delete': ['Admin', 'Manager']
+};
+
+const WRITE_ACTIONS = [
+  'auth.login', 'auth.logout',
+  'client.create', 'client.update', 'client.delete',
+  'product.create', 'product.update', 'product.delete',
+  'order.create', 'order.update', 'order.delete',
+  'orderItem.create', 'orderItem.update', 'orderItem.delete',
+  'payment.create', 'payment.delete',
+  'user.create', 'user.update', 'user.delete', 'user.resetPassword',
+  'image.delete'
+];
+
+function routeRequest(req) {
+  const action = req.action;
+  if (!action) {
+    throw new ApiError('API action is required', 'MISSING_ACTION');
+  }
+  if (!ROLE_PERMISSIONS[action]) {
+    throw new ApiError('Unknown API action: ' + action, 'UNKNOWN_ACTION');
+  }
+
+  let authUser = null;
+  if (PUBLIC_ACTIONS.indexOf(action) === -1) {
+    authUser = validateSessionToken(req.token);
+    if (!authUser) {
+      throw new ApiError('Unauthorized or expired session. Please log in again.', 'UNAUTHORIZED');
+    }
+    const allowedRoles = ROLE_PERMISSIONS[action];
+    if (allowedRoles.indexOf(authUser.role) === -1) {
+      throw new ApiError('You do not have permission to perform this action.', 'FORBIDDEN');
+    }
+  }
+
+  const handler = function () {
+    switch (action) {
+      // System
+      case 'system.healthCheck': return handleHealthCheck();
+
+      // Auth
+      case 'auth.login': return handleLogin(req.data);
+      case 'auth.logout': return handleLogout(req.token);
+      case 'auth.validateSession': return ok('Session valid', { user: sanitizeUser(authUser) });
+
+      // Clients
+      case 'client.create': return handleClientCreate(req.data);
+      case 'client.update': return handleClientUpdate(req.data);
+      case 'client.delete': return handleClientDelete(req.data);
+      case 'client.getAll': return handleClientGetAll(req.data);
+      case 'client.getById': return handleClientGetById(req.data);
+      case 'client.search': return handleClientSearch(req.data);
+
+      // Products
+      case 'product.create': return handleProductCreate(req.data);
+      case 'product.update': return handleProductUpdate(req.data);
+      case 'product.delete': return handleProductDelete(req.data);
+      case 'product.getAll': return handleProductGetAll(req.data);
+      case 'product.getById': return handleProductGetById(req.data);
+      case 'product.search': return handleProductSearch(req.data);
+
+      // Orders
+      case 'order.create': return handleOrderCreate(req.data, authUser);
+      case 'order.update': return handleOrderUpdate(req.data, authUser);
+      case 'order.delete': return handleOrderDelete(req.data, authUser);
+      case 'order.getAll': return handleOrderGetAll(req.data);
+      case 'order.getById': return handleOrderGetById(req.data);
+      case 'order.getByClient': return handleOrderGetByClient(req.data);
+      case 'order.getByProduct': return handleOrderGetByProduct(req.data);
+
+      // Order Items
+      case 'orderItem.create': return handleOrderItemCreate(req.data);
+      case 'orderItem.update': return handleOrderItemUpdate(req.data);
+      case 'orderItem.delete': return handleOrderItemDelete(req.data);
+      case 'orderItem.getAll': return handleOrderItemGetAll(req.data);
+      case 'orderItem.getByOrder': return handleOrderItemGetByOrder(req.data);
+
+      // Payments
+      case 'payment.create': return handlePaymentCreate(req.data, authUser);
+      case 'payment.delete': return handlePaymentDelete(req.data, authUser);
+      case 'payment.getAll': return handlePaymentGetAll(req.data);
+      case 'payment.getByClient': return handlePaymentGetByClient(req.data);
+      case 'payment.getByOrder': return handlePaymentGetByOrder(req.data);
+
+      // Users
+      case 'user.create': return handleUserCreate(req.data, authUser);
+      case 'user.update': return handleUserUpdate(req.data, authUser);
+      case 'user.delete': return handleUserDelete(req.data, authUser);
+      case 'user.resetPassword': return handleUserResetPassword(req.data, authUser);
+      case 'user.getAll': return handleUserGetAll(req.data);
+      case 'user.getById': return handleUserGetById(req.data, authUser);
+
+      // Dashboard
+      case 'dashboard.getSummary': return handleDashboardSummary(req.data);
+      case 'dashboard.getMonthlyAnalytics': return handleDashboardMonthlyAnalytics(req.data);
+      case 'dashboard.getAreaAnalytics': return handleDashboardAreaAnalytics(req.data);
+
+      // Images
+      case 'image.upload': return handleImageUpload(req.data);
+      case 'image.delete': return handleImageDelete(req.data);
+
+      default:
+        throw new ApiError('Unhandled action: ' + action, 'UNKNOWN_ACTION');
+    }
+  };
+
+  if (WRITE_ACTIONS.indexOf(action) !== -1) {
+    return withLock(handler);
+  }
+  return handler();
+}
+
+function withLock(fn) {
+  const lock = LockService.getScriptLock();
+  const acquired = lock.tryLock(CONFIG.LOCK_TIMEOUT_MS);
+  if (!acquired) {
+    throw new ApiError('Server is busy processing another request. Please retry in a moment.', 'LOCK_TIMEOUT');
+  }
+  try {
+    return fn();
+  } finally {
+    SpreadsheetApp.flush();
+    lock.releaseLock();
+  }
+}
+
+/* ============================
+ * 5. SETUP & SPREADSHEET LAYER
+ * ============================ */
+function getSpreadsheetId() {
+  const props = PropertiesService.getScriptProperties();
+  const propId = props.getProperty('SPREADSHEET_ID');
+  if (propId) return propId;
+  if (CONFIG.SPREADSHEET_ID && CONFIG.SPREADSHEET_ID !== 'YOUR_SPREADSHEET_ID') {
+    return CONFIG.SPREADSHEET_ID;
+  }
+  throw new ApiError('Spreadsheet ID is not configured. Update CONFIG.SPREADSHEET_ID or run setupInitialEnvironment().', 'CONFIG_ERROR');
+}
+
+function getSpreadsheet() {
+  const ssId = getSpreadsheetId();
+  return SpreadsheetApp.openById(ssId);
+}
+
+function getSheet(sheetName) {
+  const ss = getSpreadsheet();
+  let sheet = ss.getSheetByName(sheetName);
+  if (!sheet) {
+    const schema = CONFIG.SCHEMAS[sheetName];
+    if (!schema) {
+      throw new ApiError('Unknown sheet: ' + sheetName, 'SHEET_NOT_FOUND');
+    }
+    sheet = ss.insertSheet(sheetName);
+    sheet.getRange(1, 1, 1, schema.length).setValues([schema]);
+    sheet.setFrozenRows(1);
+  }
+  return sheet;
+}
+
+/**
+ * Run ONCE manually from Apps Script Editor to initialize all sheets,
+ * Drive folders, and the initial Admin user.
+ */
+function setupInitialEnvironment() {
+  const ss = getSpreadsheet();
+  Object.keys(CONFIG.SCHEMAS).forEach(function (sheetName) {
+    const headers = CONFIG.SCHEMAS[sheetName];
+    let sheet = ss.getSheetByName(sheetName);
+    if (!sheet) {
+      sheet = ss.insertSheet(sheetName);
+      sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
+      sheet.setFrozenRows(1);
+      sheet.getRange(1, 1, 1, headers.length).setFontWeight('bold').setBackground('#f3f4f6');
+    } else if (sheet.getLastRow() === 0) {
+      sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
+      sheet.setFrozenRows(1);
+    }
+  });
+
+  // Setup Drive folders and persist IDs in ScriptProperties
+  const folders = ensureDriveFolders();
+
+  // Seed initial admin user if users sheet has no data rows
+  const users = readAllRows(CONFIG.SHEETS.USERS);
+  let adminCreated = false;
+  if (users.length === 0) {
+    const now = nowIso();
+    const admin = CONFIG.INITIAL_ADMIN;
+    appendRowObject(CONFIG.SHEETS.USERS, {
+      user_id: generateNumericId('user_id', CONFIG.SHEETS.USERS, 1001),
+      name: admin.name,
+      email: admin.email,
+      mobile_number: admin.mobile_number,
+      username: admin.username,
+      password: hashPassword(admin.password),
+      profile_image: '',
+      role: 'Admin',
+      status: true,
+      last_login: '',
+      created_at: now,
+      updated_at: now
+    });
+    adminCreated = true;
+  }
+
+  // Save Spreadsheet ID in properties as well
+  PropertiesService.getScriptProperties().setProperty('SPREADSHEET_ID', ss.getId());
+
+  const summary = {
+    spreadsheet_id: ss.getId(),
+    sheets: Object.keys(CONFIG.SCHEMAS),
+    drive_folders: folders,
+    initial_admin_created: adminCreated,
+    initial_admin_username: adminCreated ? CONFIG.INITIAL_ADMIN.username : '(already exists)'
+  };
+  console.log('Setup complete:', JSON.stringify(summary, null, 2));
+  return summary;
+}
+
+function readAllRowsWithMeta(sheetName) {
+  const sheet = getSheet(sheetName);
+  const schema = CONFIG.SCHEMAS[sheetName];
+  const lastRow = sheet.getLastRow();
+  if (lastRow <= 1) return [];
+  const lastCol = Math.max(sheet.getLastColumn(), schema.length);
+  const values = sheet.getRange(2, 1, lastRow - 1, lastCol).getValues();
+  const headers = sheet.getRange(1, 1, 1, lastCol).getValues()[0].map(String);
+
+  const records = [];
+  for (let i = 0; i < values.length; i++) {
+    const row = values[i];
+    // Skip completely empty rows
+    const hasValue = row.some(function (cell) { return cell !== '' && cell !== null && cell !== undefined; });
+    if (!hasValue) continue;
+    const obj = {};
+    for (let c = 0; c < headers.length; c++) {
+      obj[headers[c]] = normalizeCellValue(row[c], headers[c]);
+    }
+    records.push({ rowNumber: i + 2, data: obj });
+  }
+  return records;
+}
+
+function readAllRows(sheetName) {
+  return readAllRowsWithMeta(sheetName).map(function (item) { return item.data; });
+}
+
+function findRowByField(sheetName, fieldName, value) {
+  const target = String(value);
+  const rows = readAllRowsWithMeta(sheetName);
+  for (let i = 0; i < rows.length; i++) {
+    if (String(rows[i].data[fieldName]) === target) {
+      return rows[i];
+    }
+  }
+  return null;
+}
+
+function appendRowObject(sheetName, obj) {
+  const sheet = getSheet(sheetName);
+  const schema = CONFIG.SCHEMAS[sheetName];
+  const row = schema.map(function (col) {
+    return obj[col] === undefined || obj[col] === null ? '' : obj[col];
+  });
+  const nextRow = sheet.getLastRow() + 1;
+  sheet.getRange(nextRow, 1, 1, schema.length).setValues([row]);
+  return nextRow;
+}
+
+function appendRowObjectsBatch(sheetName, objects) {
+  if (!objects || objects.length === 0) return [];
+  const sheet = getSheet(sheetName);
+  const schema = CONFIG.SCHEMAS[sheetName];
+  const startRow = sheet.getLastRow() + 1;
+  const rows = objects.map(function (obj) {
+    return schema.map(function (col) {
+      return obj[col] === undefined || obj[col] === null ? '' : obj[col];
+    });
+  });
+  sheet.getRange(startRow, 1, rows.length, schema.length).setValues(rows);
+  const rowNumbers = [];
+  for (let i = 0; i < rows.length; i++) {
+    rowNumbers.push(startRow + i);
+  }
+  return rowNumbers;
+}
+
+function updateRowObject(sheetName, rowNumber, obj) {
+  const sheet = getSheet(sheetName);
+  const schema = CONFIG.SCHEMAS[sheetName];
+  const row = schema.map(function (col) {
+    return obj[col] === undefined || obj[col] === null ? '' : obj[col];
+  });
+  sheet.getRange(rowNumber, 1, 1, schema.length).setValues([row]);
+}
+
+function deleteRowByNumber(sheetName, rowNumber) {
+  const sheet = getSheet(sheetName);
+  sheet.deleteRow(rowNumber);
+}
+
+/* ============================
+ * 6. UTILITIES & VALIDATORS
+ * ============================ */
+function normalizeCellValue(val, colName) {
+  if (val instanceof Date) {
+    if (colName === 'registration_date' || colName === 'delivery_date') {
+      return Utilities.formatDate(val, Session.getScriptTimeZone(), 'yyyy-MM-dd');
+    }
+    return val.toISOString();
+  }
+  if (colName === 'status' || colName === 'is_active') {
+    return toBoolean(val);
+  }
+  const numericCols = [
+    'client_id', 'product_id', 'order_id', 'order_item_id', 'user_id', 'payment_id', 'session_id',
+    'total_amount', 'advance_paid', 'pending_amount',
+    'purchase_price', 'selling_price', 'mrp', 'stock_quantity', 'minimum_stock',
+    'subtotal', 'discount_amount', 'tax_amount', 'grand_total',
+    'quantity', 'unit_price', 'discount', 'total_price', 'amount'
+  ];
+  if (numericCols.indexOf(colName) !== -1 && val !== '' && val !== null && val !== undefined) {
+    const n = Number(val);
+    return isNaN(n) ? val : n;
+  }
+  return val === undefined || val === null ? '' : val;
+}
+
+function nowIso() {
+  return new Date().toISOString();
+}
+
+function todayDateStr() {
+  return Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd');
+}
+
+function roundMoney(num) {
+  const n = Number(num);
+  if (isNaN(n)) return 0;
+  return Math.round((n + Number.EPSILON) * 100) / 100;
+}
+
+function toBoolean(val) {
+  if (typeof val === 'boolean') return val;
+  if (typeof val === 'number') return val !== 0;
+  const s = String(val || '').trim().toLowerCase();
+  if (s === 'false' || s === '0' || s === 'no' || s === 'inactive') return false;
+  return true;
+}
+
+function toNumber(val, fallback) {
+  if (val === '' || val === null || val === undefined) return fallback !== undefined ? fallback : 0;
+  const n = Number(val);
+  if (isNaN(n)) return fallback !== undefined ? fallback : 0;
+  return n;
+}
+
+function str(val) {
+  if (val === null || val === undefined) return '';
+  return String(val).trim();
+}
+
+function cleanMobile(val) {
+  return str(val).replace(/[^\d+]/g, '');
+}
+
+function isValidMobile(val) {
+  const digits = str(val).replace(/\D/g, '');
+  return digits.length >= 10 && digits.length <= 15;
+}
+
+function isValidEmail(val) {
+  if (!val) return true; // optional unless required
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(str(val));
+}
+
+function generateNumericId(pkField, sheetName, startBase) {
+  const props = PropertiesService.getScriptProperties();
+  const key = 'SEQ_' + sheetName + '_' + pkField;
+  let stored = Number(props.getProperty(key) || 0);
+  if (stored < startBase - 1) {
+    // Sync from existing sheet max to prevent collisions
+    const rows = readAllRows(sheetName);
+    let maxId = startBase - 1;
+    rows.forEach(function (r) {
+      const idNum = Number(r[pkField]);
+      if (!isNaN(idNum) && idNum > maxId) maxId = idNum;
+    });
+    stored = maxId;
+  }
+  const nextId = stored + 1;
+  props.setProperty(key, String(nextId));
+  return nextId;
+}
+
+function generateOrderNumber() {
+  const year = new Date().getFullYear();
+  const props = PropertiesService.getScriptProperties();
+  const key = 'ORDER_NUM_SEQ_' + year;
+  let seq = Number(props.getProperty(key) || 0);
+  if (seq === 0) {
+    const orders = readAllRows(CONFIG.SHEETS.ORDERS);
+    const prefix = 'VC-' + year + '-';
+    orders.forEach(function (o) {
+      const numStr = str(o.order_number);
+      if (numStr.indexOf(prefix) === 0) {
+        const tail = Number(numStr.slice(prefix.length));
+        if (!isNaN(tail) && tail > seq) seq = tail;
+      }
+    });
+  }
+  seq += 1;
+  props.setProperty(key, String(seq));
+  const padded = ('0000' + seq).slice(-4);
+  return 'VC-' + year + '-' + padded;
+}
+
+function paginate(items, page, limit) {
+  const total = items.length;
+  const lim = Math.max(1, Math.min(500, Number(limit) || 50));
+  const pg = Math.max(1, Number(page) || 1);
+  const start = (pg - 1) * lim;
+  const sliced = items.slice(start, start + lim);
+  return {
+    items: sliced,
+    pagination: {
+      total: total,
+      page: pg,
+      limit: lim,
+      total_pages: Math.max(1, Math.ceil(total / lim))
+    }
+  };
+}
+
+function parseDateSafe(val) {
+  if (!val) return null;
+  const d = new Date(val);
+  return isNaN(d.getTime()) ? null : d;
+}
+
+function isInDateRange(dateVal, startDate, endDate) {
+  if (!startDate && !endDate) return true;
+  const d = parseDateSafe(dateVal);
+  if (!d) return false;
+  if (startDate) {
+    const s = parseDateSafe(startDate);
+    if (s) {
+      s.setHours(0, 0, 0, 0);
+      if (d < s) return false;
+    }
+  }
+  if (endDate) {
+    const e = parseDateSafe(endDate);
+    if (e) {
+      e.setHours(23, 59, 59, 999);
+      if (d > e) return false;
+    }
+  }
+  return true;
+}
+
+function checkIdempotency(scope, key) {
+  if (!key) return null;
+  const cache = CacheService.getScriptCache();
+  const cached = cache.get('IDEMP_' + scope + '_' + key);
+  if (cached) {
+    try { return JSON.parse(cached); } catch (e) { return null; }
+  }
+  return null;
+}
+
+function storeIdempotency(scope, key, payload) {
+  if (!key) return;
+  try {
+    const cache = CacheService.getScriptCache();
+    cache.put('IDEMP_' + scope + '_' + key, JSON.stringify(payload), 600); // 10 min
+  } catch (e) {
+    // Ignore cache size limits silently
+  }
+}
+
+/* ============================
+ * 7. PASSWORD HASHING & AUTH
+ * ============================ */
+function bytesToHex(bytes) {
+  return bytes.map(function (b) {
+    const v = (b < 0) ? b + 256 : b;
+    return ('0' + v.toString(16)).slice(-2);
+  }).join('');
+}
+
+function sha256Hex(input) {
+  const digest = Utilities.computeDigest(
+    Utilities.DigestAlgorithm.SHA_256,
+    input,
+    Utilities.Charset.UTF_8
+  );
+  return bytesToHex(digest);
+}
+
+function hashPassword(plainPassword) {
+  const salt = Utilities.getUuid().replace(/-/g, '').slice(0, 24);
+  const iterations = CONFIG.PASSWORD_ITERATIONS;
+  let derived = sha256Hex(salt + ':' + plainPassword);
+  for (let i = 1; i < iterations; i++) {
+    derived = sha256Hex(derived + ':' + salt + ':' + i);
+  }
+  return 'v1$' + iterations + '$' + salt + '$' + derived;
+}
+
+function constantTimeEquals(a, b) {
+  const sa = String(a || '');
+  const sb = String(b || '');
+  if (sa.length !== sb.length) return false;
+  let diff = 0;
+  for (let i = 0; i < sa.length; i++) {
+    diff |= sa.charCodeAt(i) ^ sb.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+function verifyPassword(plainPassword, storedHash) {
+  const parts = String(storedHash || '').split('$');
+  if (parts.length !== 4 || parts[0] !== 'v1') return false;
+  const iterations = Number(parts[1]);
+  const salt = parts[2];
+  const expected = parts[3];
+  if (!iterations || !salt || !expected) return false;
+  let derived = sha256Hex(salt + ':' + plainPassword);
+  for (let i = 1; i < iterations; i++) {
+    derived = sha256Hex(derived + ':' + salt + ':' + i);
+  }
+  return constantTimeEquals(derived, expected);
+}
+
+function sanitizeUser(user) {
+  if (!user) return null;
+  const copy = Object.assign({}, user);
+  delete copy.password;
+  return copy;
+}
+
+function createSession(user) {
+  const rawToken = Utilities.getUuid().replace(/-/g, '') + Utilities.getUuid().replace(/-/g, '');
+  const tokenHash = sha256Hex(rawToken);
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + CONFIG.SESSION_TTL_HOURS * 60 * 60 * 1000);
+  const sessionId = generateNumericId('session_id', CONFIG.SHEETS.SESSIONS, 1);
+
+  appendRowObject(CONFIG.SHEETS.SESSIONS, {
+    session_id: sessionId,
+    token_hash: tokenHash,
+    user_id: user.user_id,
+    role: user.role,
+    created_at: now.toISOString(),
+    expires_at: expiresAt.toISOString(),
+    last_seen_at: now.toISOString(),
+    is_active: true
+  });
+
+  // Cache lightweight session lookup for faster API reads
+  const cache = CacheService.getScriptCache();
+  cache.put('SESS_' + tokenHash, JSON.stringify({
+    user_id: user.user_id,
+    role: user.role,
+    expires_at: expiresAt.toISOString()
+  }), 900); // 15 min cache
+
+  return { token: rawToken, expires_at: expiresAt.toISOString() };
+}
+
+function validateSessionToken(token) {
+  if (!token) return null;
+  const tokenHash = sha256Hex(token);
+  const now = new Date();
+
+  // Check cache first for speed, still verify user exists & active
+  const cache = CacheService.getScriptCache();
+  const cachedStr = cache.get('SESS_' + tokenHash);
+  if (cachedStr) {
+    try {
+      const cached = JSON.parse(cachedStr);
+      if (new Date(cached.expires_at) > now) {
+        const userRow = findRowByField(CONFIG.SHEETS.USERS, 'user_id', cached.user_id);
+        if (userRow && toBoolean(userRow.data.status)) {
+          return userRow.data;
+        }
+      }
+    } catch (e) {
+      // Fallback to sheet lookup
+    }
+  }
+
+  const sessRow = findRowByField(CONFIG.SHEETS.SESSIONS, 'token_hash', tokenHash);
+  if (!sessRow) return null;
+  const sess = sessRow.data;
+  if (!toBoolean(sess.is_active)) return null;
+  if (new Date(sess.expires_at) <= now) return null;
+
+  const userRow = findRowByField(CONFIG.SHEETS.USERS, 'user_id', sess.user_id);
+  if (!userRow || !toBoolean(userRow.data.status)) return null;
+
+  cache.put('SESS_' + tokenHash, JSON.stringify({
+    user_id: userRow.data.user_id,
+    role: userRow.data.role,
+    expires_at: sess.expires_at
+  }), 900);
+
+  return userRow.data;
+}
+
+function handleHealthCheck() {
+  let spreadsheetOk = false;
+  let sheetsPresent = [];
+  try {
+    const ss = getSpreadsheet();
+    spreadsheetOk = true;
+    sheetsPresent = ss.getSheets().map(function (s) { return s.getName(); });
+  } catch (e) {
+    spreadsheetOk = false;
+  }
+  return ok('Vardhini Creta API is running', {
+    app: CONFIG.APP_NAME,
+    version: CONFIG.API_VERSION,
+    timestamp: nowIso(),
+    spreadsheet_connected: spreadsheetOk,
+    sheets_count: sheetsPresent.length
+  });
+}
+
+function handleLogin(data) {
+  const identifier = str(data.identifier || data.username || data.email || data.mobile_number);
+  const password = String(data.password || '');
+  if (!identifier || !password) {
+    throw new ApiError('Please enter your username/email/mobile and password.', 'VALIDATION_ERROR');
+  }
+
+  const identifierLower = identifier.toLowerCase();
+  const identifierDigits = identifier.replace(/\D/g, '');
+  const userRows = readAllRowsWithMeta(CONFIG.SHEETS.USERS);
+
+  let matched = null;
+  for (let i = 0; i < userRows.length; i++) {
+    const u = userRows[i].data;
+    const uMobileDigits = str(u.mobile_number).replace(/\D/g, '');
+    if (
+      str(u.username).toLowerCase() === identifierLower ||
+      str(u.email).toLowerCase() === identifierLower ||
+      (identifierDigits.length >= 10 && uMobileDigits === identifierDigits)
+    ) {
+      matched = userRows[i];
+      break;
+    }
+  }
+
+  if (!matched || !verifyPassword(password, matched.data.password)) {
+    throw new ApiError('Invalid credentials. Please check and try again.', 'INVALID_CREDENTIALS');
+  }
+  if (!toBoolean(matched.data.status)) {
+    throw new ApiError('Your account is deactivated. Contact an administrator.', 'ACCOUNT_DISABLED');
+  }
+
+  const now = nowIso();
+  const updatedUser = Object.assign({}, matched.data, { last_login: now, updated_at: now });
+  updateRowObject(CONFIG.SHEETS.USERS, matched.rowNumber, updatedUser);
+
+  const session = createSession(updatedUser);
+  return ok('Login successful', {
+    token: session.token,
+    expires_at: session.expires_at,
+    user: sanitizeUser(updatedUser)
+  });
+}
+
+function handleLogout(token) {
+  if (!token) return ok('Logged out', null);
+  const tokenHash = sha256Hex(token);
+  const sessRow = findRowByField(CONFIG.SHEETS.SESSIONS, 'token_hash', tokenHash);
+  if (sessRow) {
+    const updated = Object.assign({}, sessRow.data, { is_active: false, last_seen_at: nowIso() });
+    updateRowObject(CONFIG.SHEETS.SESSIONS, sessRow.rowNumber, updated);
+  }
+  CacheService.getScriptCache().remove('SESS_' + tokenHash);
+  return ok('Logged out successfully', null);
+}
+
+/* ============================
+ * 8. FINANCIAL RECALCULATION
+ * ============================ */
+function computePaymentStatus(grandTotal, paidAmount) {
+  const gt = roundMoney(grandTotal);
+  const paid = roundMoney(paidAmount);
+  if (gt <= 0) return 'Paid';
+  if (paid >= gt - 0.01) return 'Paid';
+  if (paid > 0.01) return 'Partial';
+  return 'Pending';
+}
+
+function recalculateOrderFinancials(orderId) {
+  const orderRow = findRowByField(CONFIG.SHEETS.ORDERS, 'order_id', orderId);
+  if (!orderRow) return null;
+  const order = orderRow.data;
+
+  const items = readAllRows(CONFIG.SHEETS.ORDER_ITEMS).filter(function (it) {
+    return String(it.order_id) === String(orderId);
+  });
+  const subtotal = roundMoney(items.reduce(function (sum, it) {
+    return sum + toNumber(it.total_price, 0);
+  }, 0));
+
+  const discount = roundMoney(Math.max(0, toNumber(order.discount_amount, 0)));
+  const tax = roundMoney(Math.max(0, toNumber(order.tax_amount, 0)));
+  const grandTotal = roundMoney(Math.max(0, subtotal - discount + tax));
+
+  const payments = readAllRows(CONFIG.SHEETS.PAYMENTS).filter(function (p) {
+    return String(p.order_id) === String(orderId);
+  });
+  const totalPaid = roundMoney(payments.reduce(function (sum, p) {
+    return sum + toNumber(p.amount, 0);
+  }, 0));
+
+  const pending = roundMoney(Math.max(0, grandTotal - totalPaid));
+  const payStatus = order.order_status === 'Cancelled'
+    ? (totalPaid > 0 ? 'Partial' : 'Pending')
+    : computePaymentStatus(grandTotal, totalPaid);
+
+  const updated = Object.assign({}, order, {
+    subtotal: subtotal,
+    discount_amount: discount,
+    tax_amount: tax,
+    grand_total: grandTotal,
+    advance_paid: totalPaid,
+    pending_amount: order.order_status === 'Cancelled' ? 0 : pending,
+    payment_status: payStatus,
+    updated_at: nowIso()
+  });
+
+  updateRowObject(CONFIG.SHEETS.ORDERS, orderRow.rowNumber, updated);
+  return updated;
+}
+
+function recalculateClientFinancials(clientId) {
+  const clientRow = findRowByField(CONFIG.SHEETS.CLIENTS, 'client_id', clientId);
+  if (!clientRow) return null;
+
+  const orders = readAllRows(CONFIG.SHEETS.ORDERS).filter(function (o) {
+    return String(o.client_id) === String(clientId) && o.order_status !== 'Cancelled';
+  });
+  const orderIds = {};
+  let totalAmount = 0;
+  orders.forEach(function (o) {
+    orderIds[String(o.order_id)] = true;
+    totalAmount += toNumber(o.grand_total, 0);
+  });
+
+  // Authoritative payments sum from payment_transactions for this client's non-cancelled orders
+  const payments = readAllRows(CONFIG.SHEETS.PAYMENTS).filter(function (p) {
+    return String(p.client_id) === String(clientId) && orderIds[String(p.order_id)];
+  });
+  const advancePaid = roundMoney(payments.reduce(function (sum, p) {
+    return sum + toNumber(p.amount, 0);
+  }, 0));
+
+  totalAmount = roundMoney(totalAmount);
+  const pendingAmount = roundMoney(Math.max(0, totalAmount - advancePaid));
+  const paymentStatus = totalAmount <= 0 ? 'Paid' : computePaymentStatus(totalAmount, advancePaid);
+
+  const updated = Object.assign({}, clientRow.data, {
+    total_amount: totalAmount,
+    advance_paid: advancePaid,
+    pending_amount: pendingAmount,
+    payment_status: paymentStatus,
+    updated_at: nowIso()
+  });
+  updateRowObject(CONFIG.SHEETS.CLIENTS, clientRow.rowNumber, updated);
+  return updated;
+}
+
+/* ============================
+ * 9. CLIENT CRUD & SEARCH
+ * ============================ */
+function handleClientCreate(data) {
+  const shopName = str(data.shop_name);
+  const ownerName = str(data.owner_name);
+  const mobile = cleanMobile(data.mobile_number);
+
+  if (!shopName) throw new ApiError('Shop name is required', 'VALIDATION_ERROR');
+  if (!ownerName) throw new ApiError('Owner name is required', 'VALIDATION_ERROR');
+  if (!isValidMobile(mobile)) throw new ApiError('A valid mobile number (10-15 digits) is required', 'VALIDATION_ERROR');
+  if (!isValidEmail(data.email)) throw new ApiError('Invalid email address', 'VALIDATION_ERROR');
+
+  // Prevent duplicate active client with same mobile & shop name (or same mobile)
+  const existing = readAllRows(CONFIG.SHEETS.CLIENTS);
+  const mobileDigits = mobile.replace(/\D/g, '');
+  const dup = existing.find(function (c) {
+    return str(c.mobile_number).replace(/\D/g, '') === mobileDigits && toBoolean(c.status);
+  });
+  if (dup) {
+    throw new ApiError(
+      'An active client with mobile number ' + mobile + ' already exists (' + dup.shop_name + ').',
+      'DUPLICATE_RECORD'
+    );
+  }
+
+  const now = nowIso();
+  const clientId = generateNumericId('client_id', CONFIG.SHEETS.CLIENTS, 1001);
+  const record = {
+    client_id: clientId,
+    shop_name: shopName,
+    owner_name: ownerName,
+    mobile_number: mobile,
+    alternate_number: cleanMobile(data.alternate_number),
+    email: str(data.email),
+    address: str(data.address),
+    area: str(data.area),
+    city: str(data.city),
+    pincode: str(data.pincode),
+    google_map_link: str(data.google_map_link),
+    shop_image: str(data.shop_image),
+    owner_image: str(data.owner_image),
+    total_amount: 0,
+    advance_paid: 0,
+    pending_amount: 0,
+    payment_status: 'Paid',
+    registration_date: str(data.registration_date) || todayDateStr(),
+    notes: str(data.notes),
+    status: data.status !== undefined ? toBoolean(data.status) : true,
+    created_at: now,
+    updated_at: now
+  };
+
+  appendRowObject(CONFIG.SHEETS.CLIENTS, record);
+  return ok('Client created successfully', record);
+}
+
+function handleClientUpdate(data) {
+  const clientId = data.client_id;
+  if (!clientId) throw new ApiError('client_id is required', 'VALIDATION_ERROR');
+  const found = findRowByField(CONFIG.SHEETS.CLIENTS, 'client_id', clientId);
+  if (!found) throw new ApiError('Client not found', 'NOT_FOUND');
+
+  const mobile = data.mobile_number !== undefined ? cleanMobile(data.mobile_number) : found.data.mobile_number;
+  if (!isValidMobile(mobile)) throw new ApiError('Invalid mobile number', 'VALIDATION_ERROR');
+  if (data.email !== undefined && !isValidEmail(data.email)) throw new ApiError('Invalid email address', 'VALIDATION_ERROR');
+
+  // Check duplicate mobile against other active clients
+  if (data.mobile_number !== undefined) {
+    const mobileDigits = mobile.replace(/\D/g, '');
+    const dup = readAllRows(CONFIG.SHEETS.CLIENTS).find(function (c) {
+      return String(c.client_id) !== String(clientId) &&
+        toBoolean(c.status) &&
+        str(c.mobile_number).replace(/\D/g, '') === mobileDigits;
+    });
+    if (dup) {
+      throw new ApiError('Another active client already uses this mobile number (' + dup.shop_name + ').', 'DUPLICATE_RECORD');
+    }
+  }
+
+  // Note: Financial summary fields (total_amount, advance_paid, pending_amount, payment_status)
+  // are NOT directly editable; they are recalculated from orders/payments.
+  const updated = Object.assign({}, found.data, {
+    shop_name: data.shop_name !== undefined ? str(data.shop_name) : found.data.shop_name,
+    owner_name: data.owner_name !== undefined ? str(data.owner_name) : found.data.owner_name,
+    mobile_number: mobile,
+    alternate_number: data.alternate_number !== undefined ? cleanMobile(data.alternate_number) : found.data.alternate_number,
+    email: data.email !== undefined ? str(data.email) : found.data.email,
+    address: data.address !== undefined ? str(data.address) : found.data.address,
+    area: data.area !== undefined ? str(data.area) : found.data.area,
+    city: data.city !== undefined ? str(data.city) : found.data.city,
+    pincode: data.pincode !== undefined ? str(data.pincode) : found.data.pincode,
+    google_map_link: data.google_map_link !== undefined ? str(data.google_map_link) : found.data.google_map_link,
+    shop_image: data.shop_image !== undefined ? str(data.shop_image) : found.data.shop_image,
+    owner_image: data.owner_image !== undefined ? str(data.owner_image) : found.data.owner_image,
+    registration_date: data.registration_date !== undefined ? str(data.registration_date) : found.data.registration_date,
+    notes: data.notes !== undefined ? str(data.notes) : found.data.notes,
+    status: data.status !== undefined ? toBoolean(data.status) : found.data.status,
+    updated_at: nowIso()
+  });
+
+  if (!updated.shop_name) throw new ApiError('Shop name cannot be empty', 'VALIDATION_ERROR');
+  if (!updated.owner_name) throw new ApiError('Owner name cannot be empty', 'VALIDATION_ERROR');
+
+  updateRowObject(CONFIG.SHEETS.CLIENTS, found.rowNumber, updated);
+  return ok('Client updated successfully', updated);
+}
+
+function handleClientDelete(data) {
+  const clientId = data.client_id;
+  if (!clientId) throw new ApiError('client_id is required', 'VALIDATION_ERROR');
+  const found = findRowByField(CONFIG.SHEETS.CLIENTS, 'client_id', clientId);
+  if (!found) throw new ApiError('Client not found', 'NOT_FOUND');
+
+  // Soft delete to preserve financial history
+  const updated = Object.assign({}, found.data, {
+    status: false,
+    updated_at: nowIso()
+  });
+  updateRowObject(CONFIG.SHEETS.CLIENTS, found.rowNumber, updated);
+  return ok('Client deactivated successfully', updated);
+}
+
+function handleClientGetAll(data) {
+  let clients = readAllRows(CONFIG.SHEETS.CLIENTS);
+
+  if (data.status !== undefined && data.status !== '' && data.status !== 'all') {
+    const wantActive = toBoolean(data.status);
+    clients = clients.filter(function (c) { return toBoolean(c.status) === wantActive; });
+  }
+  if (data.payment_status && data.payment_status !== 'all') {
+    clients = clients.filter(function (c) {
+      return str(c.payment_status).toLowerCase() === str(data.payment_status).toLowerCase();
+    });
+  }
+  if (data.area && data.area !== 'all') {
+    clients = clients.filter(function (c) {
+      return str(c.area).toLowerCase() === str(data.area).toLowerCase();
+    });
+  }
+  if (data.pending_only) {
+    clients = clients.filter(function (c) { return toNumber(c.pending_amount, 0) > 0; });
+  }
+  if (data.query) {
+    const q = str(data.query).toLowerCase();
+    clients = clients.filter(function (c) {
+      return str(c.shop_name).toLowerCase().indexOf(q) !== -1 ||
+        str(c.owner_name).toLowerCase().indexOf(q) !== -1 ||
+        str(c.mobile_number).toLowerCase().indexOf(q) !== -1 ||
+        str(c.area).toLowerCase().indexOf(q) !== -1 ||
+        str(c.city).toLowerCase().indexOf(q) !== -1;
+    });
+  }
+
+  clients.sort(function (a, b) {
+    return str(a.shop_name).localeCompare(str(b.shop_name));
+  });
+
+  if (data.page || data.limit) {
+    return ok('Clients fetched successfully', paginate(clients, data.page, data.limit));
+  }
+  return ok('Clients fetched successfully', clients);
+}
+
+function handleClientGetById(data) {
+  const clientId = data.client_id;
+  if (!clientId) throw new ApiError('client_id is required', 'VALIDATION_ERROR');
+  const found = findRowByField(CONFIG.SHEETS.CLIENTS, 'client_id', clientId);
+  if (!found) throw new ApiError('Client not found', 'NOT_FOUND');
+
+  if (data.include_summary) {
+    const orders = readAllRows(CONFIG.SHEETS.ORDERS).filter(function (o) {
+      return String(o.client_id) === String(clientId);
+    });
+    const activeOrders = orders.filter(function (o) { return o.order_status !== 'Cancelled'; });
+    const payments = readAllRows(CONFIG.SHEETS.PAYMENTS).filter(function (p) {
+      return String(p.client_id) === String(clientId);
+    });
+    const avgOrder = activeOrders.length > 0
+      ? roundMoney(toNumber(found.data.total_amount, 0) / activeOrders.length)
+      : 0;
+    return ok('Client fetched successfully', {
+      client: found.data,
+      summary: {
+        total_orders: orders.length,
+        active_orders: activeOrders.length,
+        average_order_value: avgOrder,
+        payment_count: payments.length
+      }
+    });
+  }
+
+  return ok('Client fetched successfully', found.data);
+}
+
+function handleClientSearch(data) {
+  const q = str(data.query || data.q).toLowerCase();
+  const limit = Math.max(1, Math.min(100, Number(data.limit) || 20));
+  let clients = readAllRows(CONFIG.SHEETS.CLIENTS);
+  if (data.active_only !== false) {
+    clients = clients.filter(function (c) { return toBoolean(c.status); });
+  }
+  if (q) {
+    clients = clients.filter(function (c) {
+      return str(c.shop_name).toLowerCase().indexOf(q) !== -1 ||
+        str(c.owner_name).toLowerCase().indexOf(q) !== -1 ||
+        str(c.mobile_number).replace(/\D/g, '').indexOf(q.replace(/\D/g, '') || '__nomatch__') !== -1 ||
+        str(c.mobile_number).toLowerCase().indexOf(q) !== -1 ||
+        str(c.area).toLowerCase().indexOf(q) !== -1 ||
+        str(c.city).toLowerCase().indexOf(q) !== -1;
+    });
+  }
+  return ok('Client search complete', clients.slice(0, limit));
+}
+
+/* ============================
+ * 10. PRODUCT CRUD & SEARCH
+ * ============================ */
+function handleProductCreate(data) {
+  const productName = str(data.product_name);
+  const productCode = str(data.product_code).toUpperCase();
+  const sellingPrice = roundMoney(toNumber(data.selling_price, -1));
+  const purchasePrice = roundMoney(toNumber(data.purchase_price, 0));
+  const mrp = roundMoney(toNumber(data.mrp, sellingPrice));
+  const stockQty = roundMoney(toNumber(data.stock_quantity, 0));
+  const minStock = roundMoney(toNumber(data.minimum_stock, 0));
+
+  if (!productName) throw new ApiError('Product name is required', 'VALIDATION_ERROR');
+  if (!productCode) throw new ApiError('Product code (SKU) is required', 'VALIDATION_ERROR');
+  if (sellingPrice < 0) throw new ApiError('Selling price must be 0 or greater', 'VALIDATION_ERROR');
+  if (purchasePrice < 0) throw new ApiError('Purchase price cannot be negative', 'VALIDATION_ERROR');
+  if (stockQty < 0) throw new ApiError('Stock quantity cannot be negative', 'VALIDATION_ERROR');
+
+  // Prevent duplicate product code
+  const existing = readAllRows(CONFIG.SHEETS.PRODUCTS);
+  const dup = existing.find(function (p) {
+    return str(p.product_code).toUpperCase() === productCode;
+  });
+  if (dup) {
+    throw new ApiError('Product code "' + productCode + '" already exists.', 'DUPLICATE_RECORD');
+  }
+
+  const now = nowIso();
+  const productId = generateNumericId('product_id', CONFIG.SHEETS.PRODUCTS, 2001);
+  const record = {
+    product_id: productId,
+    product_name: productName,
+    product_code: productCode,
+    category: str(data.category),
+    brand_name: str(data.brand_name) || CONFIG.APP_NAME,
+    description: str(data.description),
+    unit: str(data.unit) || 'Piece',
+    purchase_price: purchasePrice,
+    selling_price: sellingPrice,
+    mrp: mrp,
+    stock_quantity: stockQty,
+    minimum_stock: minStock,
+    product_image: str(data.product_image),
+    barcode: str(data.barcode),
+    status: data.status !== undefined ? toBoolean(data.status) : true,
+    created_at: now,
+    updated_at: now
+  };
+
+  appendRowObject(CONFIG.SHEETS.PRODUCTS, record);
+  return ok('Product created successfully', record);
+}
+
+function handleProductUpdate(data) {
+  const productId = data.product_id;
+  if (!productId) throw new ApiError('product_id is required', 'VALIDATION_ERROR');
+  const found = findRowByField(CONFIG.SHEETS.PRODUCTS, 'product_id', productId);
+  if (!found) throw new ApiError('Product not found', 'NOT_FOUND');
+
+  const newCode = data.product_code !== undefined ? str(data.product_code).toUpperCase() : found.data.product_code;
+  if (!newCode) throw new ApiError('Product code cannot be empty', 'VALIDATION_ERROR');
+
+  if (data.product_code !== undefined && newCode !== str(found.data.product_code).toUpperCase()) {
+    const dup = readAllRows(CONFIG.SHEETS.PRODUCTS).find(function (p) {
+      return String(p.product_id) !== String(productId) && str(p.product_code).toUpperCase() === newCode;
+    });
+    if (dup) {
+      throw new ApiError('Another product already uses SKU "' + newCode + '".', 'DUPLICATE_RECORD');
+    }
+  }
+
+  const sellingPrice = data.selling_price !== undefined ? roundMoney(toNumber(data.selling_price, -1)) : found.data.selling_price;
+  const purchasePrice = data.purchase_price !== undefined ? roundMoney(toNumber(data.purchase_price, -1)) : found.data.purchase_price;
+  const stockQty = data.stock_quantity !== undefined ? roundMoney(toNumber(data.stock_quantity, -1)) : found.data.stock_quantity;
+  if (sellingPrice < 0 || purchasePrice < 0 || stockQty < 0) {
+    throw new ApiError('Prices and stock quantities cannot be negative', 'VALIDATION_ERROR');
+  }
+
+  const updated = Object.assign({}, found.data, {
+    product_name: data.product_name !== undefined ? str(data.product_name) : found.data.product_name,
+    product_code: newCode,
+    category: data.category !== undefined ? str(data.category) : found.data.category,
+    brand_name: data.brand_name !== undefined ? str(data.brand_name) : found.data.brand_name,
+    description: data.description !== undefined ? str(data.description) : found.data.description,
+    unit: data.unit !== undefined ? str(data.unit) : found.data.unit,
+    purchase_price: purchasePrice,
+    selling_price: sellingPrice,
+    mrp: data.mrp !== undefined ? roundMoney(toNumber(data.mrp, 0)) : found.data.mrp,
+    stock_quantity: stockQty,
+    minimum_stock: data.minimum_stock !== undefined ? roundMoney(toNumber(data.minimum_stock, 0)) : found.data.minimum_stock,
+    product_image: data.product_image !== undefined ? str(data.product_image) : found.data.product_image,
+    barcode: data.barcode !== undefined ? str(data.barcode) : found.data.barcode,
+    status: data.status !== undefined ? toBoolean(data.status) : found.data.status,
+    updated_at: nowIso()
+  });
+
+  if (!updated.product_name) throw new ApiError('Product name cannot be empty', 'VALIDATION_ERROR');
+
+  updateRowObject(CONFIG.SHEETS.PRODUCTS, found.rowNumber, updated);
+  return ok('Product updated successfully', updated);
+}
+
+function handleProductDelete(data) {
+  const productId = data.product_id;
+  if (!productId) throw new ApiError('product_id is required', 'VALIDATION_ERROR');
+  const found = findRowByField(CONFIG.SHEETS.PRODUCTS, 'product_id', productId);
+  if (!found) throw new ApiError('Product not found', 'NOT_FOUND');
+
+  // Soft delete
+  const updated = Object.assign({}, found.data, { status: false, updated_at: nowIso() });
+  updateRowObject(CONFIG.SHEETS.PRODUCTS, found.rowNumber, updated);
+  return ok('Product deactivated successfully', updated);
+}
+
+function handleProductGetAll(data) {
+  let products = readAllRows(CONFIG.SHEETS.PRODUCTS);
+  if (data.status !== undefined && data.status !== '' && data.status !== 'all') {
+    const wantActive = toBoolean(data.status);
+    products = products.filter(function (p) { return toBoolean(p.status) === wantActive; });
+  }
+  if (data.category && data.category !== 'all') {
+    products = products.filter(function (p) {
+      return str(p.category).toLowerCase() === str(data.category).toLowerCase();
+    });
+  }
+  if (data.low_stock) {
+    products = products.filter(function (p) {
+      return toBoolean(p.status) && toNumber(p.stock_quantity, 0) <= toNumber(p.minimum_stock, 0);
+    });
+  }
+  if (data.out_of_stock) {
+    products = products.filter(function (p) {
+      return toBoolean(p.status) && toNumber(p.stock_quantity, 0) <= 0;
+    });
+  }
+  if (data.query) {
+    const q = str(data.query).toLowerCase();
+    products = products.filter(function (p) {
+      return str(p.product_name).toLowerCase().indexOf(q) !== -1 ||
+        str(p.product_code).toLowerCase().indexOf(q) !== -1 ||
+        str(p.brand_name).toLowerCase().indexOf(q) !== -1 ||
+        str(p.category).toLowerCase().indexOf(q) !== -1 ||
+        str(p.barcode).toLowerCase().indexOf(q) !== -1;
+    });
+  }
+
+  products.sort(function (a, b) {
+    return str(a.product_name).localeCompare(str(b.product_name));
+  });
+
+  if (data.page || data.limit) {
+    return ok('Products fetched successfully', paginate(products, data.page, data.limit));
+  }
+  return ok('Products fetched successfully', products);
+}
+
+function handleProductGetById(data) {
+  const productId = data.product_id;
+  if (!productId) throw new ApiError('product_id is required', 'VALIDATION_ERROR');
+  const found = findRowByField(CONFIG.SHEETS.PRODUCTS, 'product_id', productId);
+  if (!found) throw new ApiError('Product not found', 'NOT_FOUND');
+  return ok('Product fetched successfully', found.data);
+}
+
+function handleProductSearch(data) {
+  const q = str(data.query || data.q).toLowerCase();
+  const limit = Math.max(1, Math.min(100, Number(data.limit) || 20));
+  let products = readAllRows(CONFIG.SHEETS.PRODUCTS);
+  if (data.active_only !== false) {
+    products = products.filter(function (p) { return toBoolean(p.status); });
+  }
+  if (q) {
+    products = products.filter(function (p) {
+      return str(p.product_name).toLowerCase().indexOf(q) !== -1 ||
+        str(p.product_code).toLowerCase().indexOf(q) !== -1 ||
+        str(p.brand_name).toLowerCase().indexOf(q) !== -1 ||
+        str(p.category).toLowerCase().indexOf(q) !== -1 ||
+        str(p.barcode).toLowerCase().indexOf(q) !== -1;
+    });
+  }
+  return ok('Product search complete', products.slice(0, limit));
+}
+
+/* ============================
+ * 11. ORDER CRUD & WORKFLOWS
+ * ============================ */
+function handleOrderCreate(data, authUser) {
+  // Prevent duplicate submission with optional idempotency key
+  const idempKey = str(data.idempotency_key);
+  if (idempKey) {
+    const cached = checkIdempotency('ORDER_CREATE', idempKey);
+    if (cached) return ok('Order already created', cached);
+  }
+
+  const clientId = data.client_id;
+  if (!clientId) throw new ApiError('Please select a client.', 'VALIDATION_ERROR');
+  const clientRow = findRowByField(CONFIG.SHEETS.CLIENTS, 'client_id', clientId);
+  if (!clientRow) throw new ApiError('Selected client does not exist.', 'NOT_FOUND');
+  if (!toBoolean(clientRow.data.status)) {
+    throw new ApiError('Selected client is inactive.', 'VALIDATION_ERROR');
+  }
+
+  const itemsInput = Array.isArray(data.items) ? data.items : [];
+  if (itemsInput.length === 0) {
+    throw new ApiError('Please add at least one product to the order.', 'VALIDATION_ERROR');
+  }
+
+  // Load products once for validation & stock update
+  const productRows = readAllRowsWithMeta(CONFIG.SHEETS.PRODUCTS);
+  const productMap = {};
+  productRows.forEach(function (pr) {
+    productMap[String(pr.data.product_id)] = pr;
+  });
+
+  // Aggregate requested quantities per product to validate combined stock
+  const requestedQtyByProduct = {};
+  const preparedItems = [];
+  let subtotal = 0;
+
+  for (let i = 0; i < itemsInput.length; i++) {
+    const item = itemsInput[i];
+    const pId = String(item.product_id || '');
+    const pMeta = productMap[pId];
+    if (!pMeta) {
+      throw new ApiError('Product ID ' + pId + ' does not exist.', 'NOT_FOUND');
+    }
+    if (!toBoolean(pMeta.data.status)) {
+      throw new ApiError('Product "' + pMeta.data.product_name + '" is inactive.', 'VALIDATION_ERROR');
+    }
+    const qty = roundMoney(toNumber(item.quantity, 0));
+    if (qty <= 0) {
+      throw new ApiError('Quantity for "' + pMeta.data.product_name + '" must be greater than zero.', 'VALIDATION_ERROR');
+    }
+    const unitPrice = item.unit_price !== undefined
+      ? roundMoney(toNumber(item.unit_price, -1))
+      : roundMoney(toNumber(pMeta.data.selling_price, 0));
+    if (unitPrice < 0) {
+      throw new ApiError('Unit price cannot be negative.', 'VALIDATION_ERROR');
+    }
+    const itemDiscount = roundMoney(Math.max(0, toNumber(item.discount, 0)));
+    const grossLine = roundMoney(qty * unitPrice);
+    if (itemDiscount > grossLine) {
+      throw new ApiError('Item discount exceeds line total for "' + pMeta.data.product_name + '".', 'VALIDATION_ERROR');
+    }
+    const lineTotal = roundMoney(grossLine - itemDiscount);
+
+    requestedQtyByProduct[pId] = roundMoney((requestedQtyByProduct[pId] || 0) + qty);
+    subtotal = roundMoney(subtotal + lineTotal);
+
+    preparedItems.push({
+      product_id: pMeta.data.product_id,
+      product_name: pMeta.data.product_name,
+      product_code: pMeta.data.product_code,
+      quantity: qty,
+      unit_price: unitPrice,
+      discount: itemDiscount,
+      total_price: lineTotal
+    });
+  }
+
+  // Validate stock availability for all products before writing anything
+  Object.keys(requestedQtyByProduct).forEach(function (pId) {
+    const pMeta = productMap[pId];
+    const available = roundMoney(toNumber(pMeta.data.stock_quantity, 0));
+    const needed = requestedQtyByProduct[pId];
+    if (needed > available + 0.0001) {
+      throw new ApiError(
+        'Insufficient stock for "' + pMeta.data.product_name + '". Available: ' + available + ', Requested: ' + needed,
+        'INSUFFICIENT_STOCK'
+      );
+    }
+  });
+
+  const overallDiscount = roundMoney(Math.max(0, toNumber(data.discount_amount, 0)));
+  if (overallDiscount > subtotal) {
+    throw new ApiError('Overall discount cannot exceed subtotal.', 'VALIDATION_ERROR');
+  }
+  const taxAmount = roundMoney(Math.max(0, toNumber(data.tax_amount, 0)));
+  const grandTotal = roundMoney(subtotal - overallDiscount + taxAmount);
+
+  const advancePaid = roundMoney(Math.max(0, toNumber(data.advance_paid, 0)));
+  if (advancePaid > grandTotal + 0.01) {
+    throw new ApiError('Advance paid cannot exceed the grand total (₹' + grandTotal + ').', 'VALIDATION_ERROR');
+  }
+  const pendingAmount = roundMoney(Math.max(0, grandTotal - advancePaid));
+  const paymentStatus = computePaymentStatus(grandTotal, advancePaid);
+  const orderStatus = CONFIG.ORDER_STATUSES.indexOf(str(data.order_status)) !== -1
+    ? str(data.order_status)
+    : 'Confirmed';
+
+  const now = nowIso();
+  const orderId = generateNumericId('order_id', CONFIG.SHEETS.ORDERS, 3001);
+  const orderNumber = generateOrderNumber();
+
+  const orderRecord = {
+    order_id: orderId,
+    order_number: orderNumber,
+    client_id: clientRow.data.client_id,
+    order_date: str(data.order_date) || now,
+    subtotal: subtotal,
+    discount_amount: overallDiscount,
+    tax_amount: taxAmount,
+    grand_total: grandTotal,
+    advance_paid: advancePaid,
+    pending_amount: pendingAmount,
+    payment_status: paymentStatus,
+    order_status: orderStatus,
+    delivery_address: str(data.delivery_address) || str(clientRow.data.address),
+    delivery_date: str(data.delivery_date),
+    notes: str(data.notes),
+    created_at: now,
+    updated_at: now
+  };
+
+  // Compensation tracking for safe rollback if mid-write fails
+  const insertedOrderItems = [];
+  const productSnapshots = [];
+  let orderRowNum = null;
+  let paymentRowNum = null;
+
+  try {
+    orderRowNum = appendRowObject(CONFIG.SHEETS.ORDERS, orderRecord);
+
+    const itemRecords = preparedItems.map(function (it) {
+      return {
+        order_item_id: generateNumericId('order_item_id', CONFIG.SHEETS.ORDER_ITEMS, 5001),
+        order_id: orderId,
+        product_id: it.product_id,
+        quantity: it.quantity,
+        unit_price: it.unit_price,
+        discount: it.discount,
+        total_price: it.total_price
+      };
+    });
+    const rowNums = appendRowObjectsBatch(CONFIG.SHEETS.ORDER_ITEMS, itemRecords);
+    rowNums.forEach(function (rn) { insertedOrderItems.push(rn); });
+
+    // Record initial payment transaction if advance > 0
+    let paymentRecord = null;
+    if (advancePaid > 0) {
+      const method = CONFIG.PAYMENT_METHODS.indexOf(str(data.payment_method)) !== -1
+        ? str(data.payment_method)
+        : 'Cash';
+      paymentRecord = {
+        payment_id: generateNumericId('payment_id', CONFIG.SHEETS.PAYMENTS, 7001),
+        order_id: orderId,
+        client_id: clientRow.data.client_id,
+        payment_date: str(data.payment_date) || todayDateStr(),
+        amount: advancePaid,
+        payment_method: method,
+        transaction_reference: str(data.transaction_reference),
+        notes: 'Initial advance payment for ' + orderNumber,
+        created_by: authUser ? (authUser.name || authUser.username) : 'System',
+        created_at: now
+      };
+      paymentRowNum = appendRowObject(CONFIG.SHEETS.PAYMENTS, paymentRecord);
+    }
+
+    // Deduct stock from products
+    Object.keys(requestedQtyByProduct).forEach(function (pId) {
+      const pMeta = productMap[pId];
+      productSnapshots.push({ rowNumber: pMeta.rowNumber, data: Object.assign({}, pMeta.data) });
+      const newStock = roundMoney(Math.max(0, toNumber(pMeta.data.stock_quantity, 0) - requestedQtyByProduct[pId]));
+      const updatedProd = Object.assign({}, pMeta.data, {
+        stock_quantity: newStock,
+        updated_at: now
+      });
+      updateRowObject(CONFIG.SHEETS.PRODUCTS, pMeta.rowNumber, updatedProd);
+    });
+
+    // Recalculate client financial summaries from underlying records
+    const updatedClient = recalculateClientFinancials(clientRow.data.client_id);
+
+    const responsePayload = {
+      order: orderRecord,
+      items: itemRecords.map(function (ir, idx) {
+        return Object.assign({}, ir, {
+          product_name: preparedItems[idx].product_name,
+          product_code: preparedItems[idx].product_code
+        });
+      }),
+      initial_payment: paymentRecord,
+      client: updatedClient
+    };
+    if (idempKey) storeIdempotency('ORDER_CREATE', idempKey, responsePayload);
+    return ok('Order created successfully', responsePayload);
+  } catch (err) {
+    // Best-effort rollback in reverse order
+    try {
+      productSnapshots.forEach(function (snap) {
+        updateRowObject(CONFIG.SHEETS.PRODUCTS, snap.rowNumber, snap.data);
+      });
+      if (paymentRowNum) deleteRowByNumber(CONFIG.SHEETS.PAYMENTS, paymentRowNum);
+      for (let k = insertedOrderItems.length - 1; k >= 0; k--) {
+        deleteRowByNumber(CONFIG.SHEETS.ORDER_ITEMS, insertedOrderItems[k]);
+      }
+      if (orderRowNum) deleteRowByNumber(CONFIG.SHEETS.ORDERS, orderRowNum);
+    } catch (rollbackErr) {
+      console.error('Rollback error during order.create:', rollbackErr);
+    }
+    throw err;
+  }
+}
+
+function handleOrderUpdate(data, authUser) {
+  const orderId = data.order_id;
+  if (!orderId) throw new ApiError('order_id is required', 'VALIDATION_ERROR');
+  const found = findRowByField(CONFIG.SHEETS.ORDERS, 'order_id', orderId);
+  if (!found) throw new ApiError('Order not found', 'NOT_FOUND');
+
+  const prevOrder = found.data;
+  const prevStatus = str(prevOrder.order_status);
+  const nextStatus = data.order_status !== undefined ? str(data.order_status) : prevStatus;
+
+  if (CONFIG.ORDER_STATUSES.indexOf(nextStatus) === -1) {
+    throw new ApiError('Invalid order status: ' + nextStatus, 'VALIDATION_ERROR');
+  }
+
+  // Staff cannot cancel or alter financial discounts/taxes
+  if (authUser && authUser.role === 'Staff') {
+    if (nextStatus === 'Cancelled' && prevStatus !== 'Cancelled') {
+      throw new ApiError('Only Admin or Manager can cancel orders.', 'FORBIDDEN');
+    }
+    if (data.discount_amount !== undefined || data.tax_amount !== undefined) {
+      throw new ApiError('Only Admin or Manager can modify order pricing.', 'FORBIDDEN');
+    }
+  }
+
+  const now = nowIso();
+  const orderItems = readAllRows(CONFIG.SHEETS.ORDER_ITEMS).filter(function (it) {
+    return String(it.order_id) === String(orderId);
+  });
+
+  // Handle stock restoration on cancellation or re-deduction on reactivation
+  if (prevStatus !== 'Cancelled' && nextStatus === 'Cancelled') {
+    adjustStockForItems(orderItems, +1, now);
+  } else if (prevStatus === 'Cancelled' && nextStatus !== 'Cancelled') {
+    adjustStockForItems(orderItems, -1, now);
+  }
+
+  const discount = data.discount_amount !== undefined
+    ? roundMoney(Math.max(0, toNumber(data.discount_amount, 0)))
+    : toNumber(prevOrder.discount_amount, 0);
+  const tax = data.tax_amount !== undefined
+    ? roundMoney(Math.max(0, toNumber(data.tax_amount, 0)))
+    : toNumber(prevOrder.tax_amount, 0);
+
+  const updated = Object.assign({}, prevOrder, {
+    order_status: nextStatus,
+    discount_amount: discount,
+    tax_amount: tax,
+    delivery_address: data.delivery_address !== undefined ? str(data.delivery_address) : prevOrder.delivery_address,
+    delivery_date: data.delivery_date !== undefined ? str(data.delivery_date) : prevOrder.delivery_date,
+    notes: data.notes !== undefined ? str(data.notes) : prevOrder.notes,
+    updated_at: now
+  });
+  updateRowObject(CONFIG.SHEETS.ORDERS, found.rowNumber, updated);
+
+  // Recalculate financials strictly from items & payment_transactions
+  const recalcOrder = recalculateOrderFinancials(orderId);
+  recalculateClientFinancials(prevOrder.client_id);
+
+  return ok('Order updated successfully', recalcOrder);
+}
+
+function adjustStockForItems(items, directionSign, timestamp) {
+  const productRows = readAllRowsWithMeta(CONFIG.SHEETS.PRODUCTS);
+  const productMap = {};
+  productRows.forEach(function (pr) {
+    productMap[String(pr.data.product_id)] = pr;
+  });
+  items.forEach(function (it) {
+    const pMeta = productMap[String(it.product_id)];
+    if (!pMeta) return;
+    const current = toNumber(pMeta.data.stock_quantity, 0);
+    const delta = toNumber(it.quantity, 0) * directionSign;
+    const nextStock = roundMoney(current + delta);
+    if (nextStock < -0.0001) {
+      throw new ApiError('Insufficient stock to restore order for "' + pMeta.data.product_name + '".', 'INSUFFICIENT_STOCK');
+    }
+    const updatedProd = Object.assign({}, pMeta.data, {
+      stock_quantity: Math.max(0, nextStock),
+      updated_at: timestamp
+    });
+    updateRowObject(CONFIG.SHEETS.PRODUCTS, pMeta.rowNumber, updatedProd);
+    pMeta.data = updatedProd;
+  });
+}
+
+function handleOrderDelete(data, authUser) {
+  // Soft cancel order rather than destroying financial history
+  return handleOrderUpdate({ order_id: data.order_id, order_status: 'Cancelled' }, authUser);
+}
+
+function enrichOrders(orders) {
+  const clients = readAllRows(CONFIG.SHEETS.CLIENTS);
+  const clientMap = {};
+  clients.forEach(function (c) { clientMap[String(c.client_id)] = c; });
+
+  const items = readAllRows(CONFIG.SHEETS.ORDER_ITEMS);
+  const products = readAllRows(CONFIG.SHEETS.PRODUCTS);
+  const productMap = {};
+  products.forEach(function (p) { productMap[String(p.product_id)] = p; });
+
+  const itemsByOrder = {};
+  items.forEach(function (it) {
+    const k = String(it.order_id);
+    if (!itemsByOrder[k]) itemsByOrder[k] = [];
+    const prod = productMap[String(it.product_id)];
+    itemsByOrder[k].push(Object.assign({}, it, {
+      product_name: prod ? prod.product_name : 'Unknown Product',
+      product_code: prod ? prod.product_code : ''
+    }));
+  });
+
+  return orders.map(function (o) {
+    const cl = clientMap[String(o.client_id)];
+    const oItems = itemsByOrder[String(o.order_id)] || [];
+    return Object.assign({}, o, {
+      client_name: cl ? cl.shop_name : 'Unknown Shop',
+      owner_name: cl ? cl.owner_name : '',
+      client_mobile: cl ? cl.mobile_number : '',
+      client_area: cl ? cl.area : '',
+      item_count: oItems.length,
+      total_quantity: roundMoney(oItems.reduce(function (s, i) { return s + toNumber(i.quantity, 0); }, 0)),
+      product_summary: oItems.slice(0, 3).map(function (i) {
+        return i.product_name + ' ×' + i.quantity;
+      }).join(', ') + (oItems.length > 3 ? ' +' + (oItems.length - 3) + ' more' : '')
+    });
+  });
+}
+
+function handleOrderGetAll(data) {
+  let orders = readAllRows(CONFIG.SHEETS.ORDERS);
+
+  if (data.client_id) {
+    orders = orders.filter(function (o) { return String(o.client_id) === String(data.client_id); });
+  }
+  if (data.order_status && data.order_status !== 'all') {
+    orders = orders.filter(function (o) {
+      return str(o.order_status).toLowerCase() === str(data.order_status).toLowerCase();
+    });
+  }
+  if (data.payment_status && data.payment_status !== 'all') {
+    orders = orders.filter(function (o) {
+      return str(o.payment_status).toLowerCase() === str(data.payment_status).toLowerCase();
+    });
+  }
+  if (data.start_date || data.end_date) {
+    orders = orders.filter(function (o) {
+      return isInDateRange(o.order_date, data.start_date, data.end_date);
+    });
+  }
+
+  let enriched = enrichOrders(orders);
+
+  if (data.query) {
+    const q = str(data.query).toLowerCase();
+    enriched = enriched.filter(function (o) {
+      return str(o.order_number).toLowerCase().indexOf(q) !== -1 ||
+        str(o.client_name).toLowerCase().indexOf(q) !== -1 ||
+        str(o.owner_name).toLowerCase().indexOf(q) !== -1 ||
+        str(o.product_summary).toLowerCase().indexOf(q) !== -1;
+    });
+  }
+
+  enriched.sort(function (a, b) {
+    const da = parseDateSafe(a.order_date) || new Date(0);
+    const db = parseDateSafe(b.order_date) || new Date(0);
+    return db - da;
+  });
+
+  if (data.page || data.limit) {
+    return ok('Orders fetched successfully', paginate(enriched, data.page, data.limit));
+  }
+  return ok('Orders fetched successfully', enriched);
+}
+
+function handleOrderGetById(data) {
+  const orderId = data.order_id;
+  if (!orderId) throw new ApiError('order_id is required', 'VALIDATION_ERROR');
+  const found = findRowByField(CONFIG.SHEETS.ORDERS, 'order_id', orderId);
+  if (!found) throw new ApiError('Order not found', 'NOT_FOUND');
+
+  const clientRow = findRowByField(CONFIG.SHEETS.CLIENTS, 'client_id', found.data.client_id);
+  const products = readAllRows(CONFIG.SHEETS.PRODUCTS);
+  const productMap = {};
+  products.forEach(function (p) { productMap[String(p.product_id)] = p; });
+
+  const items = readAllRows(CONFIG.SHEETS.ORDER_ITEMS)
+    .filter(function (it) { return String(it.order_id) === String(orderId); })
+    .map(function (it) {
+      const prod = productMap[String(it.product_id)];
+      return Object.assign({}, it, {
+        product_name: prod ? prod.product_name : 'Unknown Product',
+        product_code: prod ? prod.product_code : '',
+        product_image: prod ? prod.product_image : '',
+        unit: prod ? prod.unit : 'Piece'
+      });
+    });
+
+  const payments = readAllRows(CONFIG.SHEETS.PAYMENTS)
+    .filter(function (p) { return String(p.order_id) === String(orderId); })
+    .sort(function (a, b) { return str(b.payment_date).localeCompare(str(a.payment_date)); });
+
+  return ok('Order fetched successfully', {
+    order: found.data,
+    client: clientRow ? clientRow.data : null,
+    items: items,
+    payments: payments
+  });
+}
+
+function handleOrderGetByClient(data) {
+  if (!data.client_id) throw new ApiError('client_id is required', 'VALIDATION_ERROR');
+  return handleOrderGetAll({ client_id: data.client_id, page: data.page, limit: data.limit });
+}
+
+function handleOrderGetByProduct(data) {
+  const productId = data.product_id;
+  if (!productId) throw new ApiError('product_id is required', 'VALIDATION_ERROR');
+  const matchingItems = readAllRows(CONFIG.SHEETS.ORDER_ITEMS).filter(function (it) {
+    return String(it.product_id) === String(productId);
+  });
+  const orderIds = {};
+  const qtyByOrder = {};
+  const revByOrder = {};
+  matchingItems.forEach(function (it) {
+    const k = String(it.order_id);
+    orderIds[k] = true;
+    qtyByOrder[k] = roundMoney((qtyByOrder[k] || 0) + toNumber(it.quantity, 0));
+    revByOrder[k] = roundMoney((revByOrder[k] || 0) + toNumber(it.total_price, 0));
+  });
+
+  const orders = readAllRows(CONFIG.SHEETS.ORDERS).filter(function (o) {
+    return orderIds[String(o.order_id)];
+  });
+  const enriched = enrichOrders(orders).map(function (o) {
+    const k = String(o.order_id);
+    return Object.assign({}, o, {
+      product_quantity_sold: qtyByOrder[k] || 0,
+      product_revenue: revByOrder[k] || 0
+    });
+  }).sort(function (a, b) {
+    return (parseDateSafe(b.order_date) || new Date(0)) - (parseDateSafe(a.order_date) || new Date(0));
+  });
+
+  return ok('Product orders fetched successfully', enriched);
+}
+
+/* ============================
+ * 12. ORDER ITEMS CRUD
+ * ============================ */
+function handleOrderItemCreate(data) {
+  const orderId = data.order_id;
+  const productId = data.product_id;
+  if (!orderId || !productId) throw new ApiError('order_id and product_id are required', 'VALIDATION_ERROR');
+  const orderRow = findRowByField(CONFIG.SHEETS.ORDERS, 'order_id', orderId);
+  if (!orderRow) throw new ApiError('Order not found', 'NOT_FOUND');
+  const prodRow = findRowByField(CONFIG.SHEETS.PRODUCTS, 'product_id', productId);
+  if (!prodRow) throw new ApiError('Product not found', 'NOT_FOUND');
+
+  const qty = roundMoney(toNumber(data.quantity, 0));
+  if (qty <= 0) throw new ApiError('Quantity must be greater than zero', 'VALIDATION_ERROR');
+  const unitPrice = data.unit_price !== undefined ? roundMoney(toNumber(data.unit_price, 0)) : roundMoney(toNumber(prodRow.data.selling_price, 0));
+  const discount = roundMoney(Math.max(0, toNumber(data.discount, 0)));
+  const totalPrice = roundMoney(Math.max(0, qty * unitPrice - discount));
+
+  if (orderRow.data.order_status !== 'Cancelled') {
+    const avail = toNumber(prodRow.data.stock_quantity, 0);
+    if (qty > avail + 0.0001) {
+      throw new ApiError('Insufficient stock. Available: ' + avail, 'INSUFFICIENT_STOCK');
+    }
+    updateRowObject(CONFIG.SHEETS.PRODUCTS, prodRow.rowNumber, Object.assign({}, prodRow.data, {
+      stock_quantity: roundMoney(Math.max(0, avail - qty)),
+      updated_at: nowIso()
+    }));
+  }
+
+  const record = {
+    order_item_id: generateNumericId('order_item_id', CONFIG.SHEETS.ORDER_ITEMS, 5001),
+    order_id: orderRow.data.order_id,
+    product_id: prodRow.data.product_id,
+    quantity: qty,
+    unit_price: unitPrice,
+    discount: discount,
+    total_price: totalPrice
+  };
+  appendRowObject(CONFIG.SHEETS.ORDER_ITEMS, record);
+  recalculateOrderFinancials(orderId);
+  recalculateClientFinancials(orderRow.data.client_id);
+  return ok('Order item added successfully', record);
+}
+
+function handleOrderItemUpdate(data) {
+  const itemId = data.order_item_id;
+  if (!itemId) throw new ApiError('order_item_id is required', 'VALIDATION_ERROR');
+  const found = findRowByField(CONFIG.SHEETS.ORDER_ITEMS, 'order_item_id', itemId);
+  if (!found) throw new ApiError('Order item not found', 'NOT_FOUND');
+
+  const orderRow = findRowByField(CONFIG.SHEETS.ORDERS, 'order_id', found.data.order_id);
+  const prodRow = findRowByField(CONFIG.SHEETS.PRODUCTS, 'product_id', found.data.product_id);
+
+  const oldQty = toNumber(found.data.quantity, 0);
+  const newQty = data.quantity !== undefined ? roundMoney(toNumber(data.quantity, 0)) : oldQty;
+  if (newQty <= 0) throw new ApiError('Quantity must be greater than zero', 'VALIDATION_ERROR');
+
+  const unitPrice = data.unit_price !== undefined ? roundMoney(toNumber(data.unit_price, 0)) : toNumber(found.data.unit_price, 0);
+  const discount = data.discount !== undefined ? roundMoney(Math.max(0, toNumber(data.discount, 0))) : toNumber(found.data.discount, 0);
+  const totalPrice = roundMoney(Math.max(0, newQty * unitPrice - discount));
+
+  // Adjust product stock by quantity delta if order is active
+  if (prodRow && orderRow && orderRow.data.order_status !== 'Cancelled' && newQty !== oldQty) {
+    const delta = newQty - oldQty;
+    const nextStock = roundMoney(toNumber(prodRow.data.stock_quantity, 0) - delta);
+    if (nextStock < -0.0001) {
+      throw new ApiError('Insufficient stock for requested quantity increase.', 'INSUFFICIENT_STOCK');
+    }
+    updateRowObject(CONFIG.SHEETS.PRODUCTS, prodRow.rowNumber, Object.assign({}, prodRow.data, {
+      stock_quantity: Math.max(0, nextStock),
+      updated_at: nowIso()
+    }));
+  }
+
+  const updated = Object.assign({}, found.data, {
+    quantity: newQty,
+    unit_price: unitPrice,
+    discount: discount,
+    total_price: totalPrice
+  });
+  updateRowObject(CONFIG.SHEETS.ORDER_ITEMS, found.rowNumber, updated);
+
+  if (orderRow) {
+    recalculateOrderFinancials(orderRow.data.order_id);
+    recalculateClientFinancials(orderRow.data.client_id);
+  }
+  return ok('Order item updated successfully', updated);
+}
+
+function handleOrderItemDelete(data) {
+  const itemId = data.order_item_id;
+  if (!itemId) throw new ApiError('order_item_id is required', 'VALIDATION_ERROR');
+  const found = findRowByField(CONFIG.SHEETS.ORDER_ITEMS, 'order_item_id', itemId);
+  if (!found) throw new ApiError('Order item not found', 'NOT_FOUND');
+
+  const orderRow = findRowByField(CONFIG.SHEETS.ORDERS, 'order_id', found.data.order_id);
+  const prodRow = findRowByField(CONFIG.SHEETS.PRODUCTS, 'product_id', found.data.product_id);
+
+  if (prodRow && orderRow && orderRow.data.order_status !== 'Cancelled') {
+    updateRowObject(CONFIG.SHEETS.PRODUCTS, prodRow.rowNumber, Object.assign({}, prodRow.data, {
+      stock_quantity: roundMoney(toNumber(prodRow.data.stock_quantity, 0) + toNumber(found.data.quantity, 0)),
+      updated_at: nowIso()
+    }));
+  }
+
+  deleteRowByNumber(CONFIG.SHEETS.ORDER_ITEMS, found.rowNumber);
+  if (orderRow) {
+    recalculateOrderFinancials(orderRow.data.order_id);
+    recalculateClientFinancials(orderRow.data.client_id);
+  }
+  return ok('Order item removed successfully', { order_item_id: itemId });
+}
+
+function handleOrderItemGetAll(data) {
+  let items = readAllRows(CONFIG.SHEETS.ORDER_ITEMS);
+  if (data.order_id) {
+    items = items.filter(function (i) { return String(i.order_id) === String(data.order_id); });
+  }
+  if (data.product_id) {
+    items = items.filter(function (i) { return String(i.product_id) === String(data.product_id); });
+  }
+  return ok('Order items fetched successfully', items);
+}
+
+function handleOrderItemGetByOrder(data) {
+  if (!data.order_id) throw new ApiError('order_id is required', 'VALIDATION_ERROR');
+  const products = readAllRows(CONFIG.SHEETS.PRODUCTS);
+  const prodMap = {};
+  products.forEach(function (p) { prodMap[String(p.product_id)] = p; });
+
+  const items = readAllRows(CONFIG.SHEETS.ORDER_ITEMS)
+    .filter(function (i) { return String(i.order_id) === String(data.order_id); })
+    .map(function (it) {
+      const p = prodMap[String(it.product_id)];
+      return Object.assign({}, it, {
+        product_name: p ? p.product_name : 'Unknown Product',
+        product_code: p ? p.product_code : ''
+      });
+    });
+  return ok('Order items fetched successfully', items);
+}
+
+/* ============================
+ * 13. PAYMENT LEDGER CRUD
+ * ============================ */
+function handlePaymentCreate(data, authUser) {
+  const idempKey = str(data.idempotency_key);
+  if (idempKey) {
+    const cached = checkIdempotency('PAYMENT_CREATE', idempKey);
+    if (cached) return ok('Payment already recorded', cached);
+  }
+
+  const orderId = data.order_id;
+  if (!orderId) throw new ApiError('order_id is required', 'VALIDATION_ERROR');
+  const orderRow = findRowByField(CONFIG.SHEETS.ORDERS, 'order_id', orderId);
+  if (!orderRow) throw new ApiError('Order not found', 'NOT_FOUND');
+  if (orderRow.data.order_status === 'Cancelled') {
+    throw new ApiError('Cannot record payment against a cancelled order.', 'VALIDATION_ERROR');
+  }
+
+  const amount = roundMoney(toNumber(data.amount, 0));
+  if (amount <= 0) throw new ApiError('Payment amount must be greater than zero.', 'VALIDATION_ERROR');
+
+  // Recompute authoritative pending balance
+  const existingPayments = readAllRows(CONFIG.SHEETS.PAYMENTS).filter(function (p) {
+    return String(p.order_id) === String(orderId);
+  });
+  const alreadyPaid = roundMoney(existingPayments.reduce(function (s, p) {
+    return s + toNumber(p.amount, 0);
+  }, 0));
+  const pending = roundMoney(Math.max(0, toNumber(orderRow.data.grand_total, 0) - alreadyPaid));
+
+  if (amount > pending + 0.01) {
+    throw new ApiError('Payment amount (₹' + amount + ') exceeds pending balance (₹' + pending + ').', 'VALIDATION_ERROR');
+  }
+
+  const method = CONFIG.PAYMENT_METHODS.indexOf(str(data.payment_method)) !== -1
+    ? str(data.payment_method)
+    : 'Cash';
+
+  const paymentRecord = {
+    payment_id: generateNumericId('payment_id', CONFIG.SHEETS.PAYMENTS, 7001),
+    order_id: orderRow.data.order_id,
+    client_id: orderRow.data.client_id,
+    payment_date: str(data.payment_date) || todayDateStr(),
+    amount: amount,
+    payment_method: method,
+    transaction_reference: str(data.transaction_reference),
+    notes: str(data.notes),
+    created_by: authUser ? (authUser.name || authUser.username) : 'System',
+    created_at: nowIso()
+  };
+
+  appendRowObject(CONFIG.SHEETS.PAYMENTS, paymentRecord);
+  const updatedOrder = recalculateOrderFinancials(orderId);
+  const updatedClient = recalculateClientFinancials(orderRow.data.client_id);
+
+  const payload = {
+    payment: paymentRecord,
+    order: updatedOrder,
+    client: updatedClient
+  };
+  if (idempKey) storeIdempotency('PAYMENT_CREATE', idempKey, payload);
+  return ok('Payment recorded successfully', payload);
+}
+
+function handlePaymentDelete(data) {
+  const paymentId = data.payment_id;
+  if (!paymentId) throw new ApiError('payment_id is required', 'VALIDATION_ERROR');
+  const found = findRowByField(CONFIG.SHEETS.PAYMENTS, 'payment_id', paymentId);
+  if (!found) throw new ApiError('Payment transaction not found', 'NOT_FOUND');
+
+  const orderId = found.data.order_id;
+  const clientId = found.data.client_id;
+  deleteRowByNumber(CONFIG.SHEETS.PAYMENTS, found.rowNumber);
+
+  const updatedOrder = recalculateOrderFinancials(orderId);
+  const updatedClient = recalculateClientFinancials(clientId);
+  return ok('Payment reversed and balances recalculated', {
+    deleted_payment_id: paymentId,
+    order: updatedOrder,
+    client: updatedClient
+  });
+}
+
+function enrichPayments(payments) {
+  const clients = readAllRows(CONFIG.SHEETS.CLIENTS);
+  const clientMap = {};
+  clients.forEach(function (c) { clientMap[String(c.client_id)] = c; });
+
+  const orders = readAllRows(CONFIG.SHEETS.ORDERS);
+  const orderMap = {};
+  orders.forEach(function (o) { orderMap[String(o.order_id)] = o; });
+
+  return payments.map(function (p) {
+    const cl = clientMap[String(p.client_id)];
+    const ord = orderMap[String(p.order_id)];
+    return Object.assign({}, p, {
+      client_name: cl ? cl.shop_name : 'Unknown Shop',
+      owner_name: cl ? cl.owner_name : '',
+      order_number: ord ? ord.order_number : ''
+    });
+  }).sort(function (a, b) {
+    const cmp = str(b.payment_date).localeCompare(str(a.payment_date));
+    if (cmp !== 0) return cmp;
+    return Number(b.payment_id) - Number(a.payment_id);
+  });
+}
+
+function handlePaymentGetAll(data) {
+  let payments = readAllRows(CONFIG.SHEETS.PAYMENTS);
+  if (data.client_id) {
+    payments = payments.filter(function (p) { return String(p.client_id) === String(data.client_id); });
+  }
+  if (data.order_id) {
+    payments = payments.filter(function (p) { return String(p.order_id) === String(data.order_id); });
+  }
+  if (data.payment_method && data.payment_method !== 'all') {
+    payments = payments.filter(function (p) {
+      return str(p.payment_method).toLowerCase() === str(data.payment_method).toLowerCase();
+    });
+  }
+  if (data.start_date || data.end_date) {
+    payments = payments.filter(function (p) {
+      return isInDateRange(p.payment_date, data.start_date, data.end_date);
+    });
+  }
+  let enriched = enrichPayments(payments);
+  if (data.query) {
+    const q = str(data.query).toLowerCase();
+    enriched = enriched.filter(function (p) {
+      return str(p.client_name).toLowerCase().indexOf(q) !== -1 ||
+        str(p.order_number).toLowerCase().indexOf(q) !== -1 ||
+        str(p.transaction_reference).toLowerCase().indexOf(q) !== -1;
+    });
+  }
+  return ok('Payments fetched successfully', enriched);
+}
+
+function handlePaymentGetByClient(data) {
+  if (!data.client_id) throw new ApiError('client_id is required', 'VALIDATION_ERROR');
+  return handlePaymentGetAll({ client_id: data.client_id });
+}
+
+function handlePaymentGetByOrder(data) {
+  if (!data.order_id) throw new ApiError('order_id is required', 'VALIDATION_ERROR');
+  return handlePaymentGetAll({ order_id: data.order_id });
+}
+
+/* ============================
+ * 14. USER MANAGEMENT CRUD
+ * ============================ */
+function handleUserCreate(data, authUser) {
+  const name = str(data.name);
+  const username = str(data.username).toLowerCase();
+  const email = str(data.email).toLowerCase();
+  const mobile = cleanMobile(data.mobile_number);
+  const password = String(data.password || '');
+  const role = str(data.role) || 'Staff';
+
+  if (!name) throw new ApiError('Name is required', 'VALIDATION_ERROR');
+  if (!username) throw new ApiError('Username is required', 'VALIDATION_ERROR');
+  if (password.length < 6) throw new ApiError('Password must be at least 6 characters', 'VALIDATION_ERROR');
+  if (email && !isValidEmail(email)) throw new ApiError('Invalid email address', 'VALIDATION_ERROR');
+  if (mobile && !isValidMobile(mobile)) throw new ApiError('Invalid mobile number', 'VALIDATION_ERROR');
+  if (CONFIG.ROLES.indexOf(role) === -1) throw new ApiError('Invalid role', 'VALIDATION_ERROR');
+
+  // Manager can only create Staff accounts
+  if (authUser && authUser.role === 'Manager' && role !== 'Staff') {
+    throw new ApiError('Managers can only create Staff accounts.', 'FORBIDDEN');
+  }
+
+  const users = readAllRows(CONFIG.SHEETS.USERS);
+  const dupUser = users.find(function (u) {
+    return str(u.username).toLowerCase() === username ||
+      (email && str(u.email).toLowerCase() === email);
+  });
+  if (dupUser) {
+    throw new ApiError('A user with that username or email already exists.', 'DUPLICATE_RECORD');
+  }
+
+  const now = nowIso();
+  const record = {
+    user_id: generateNumericId('user_id', CONFIG.SHEETS.USERS, 1001),
+    name: name,
+    email: email,
+    mobile_number: mobile,
+    username: username,
+    password: hashPassword(password),
+    profile_image: str(data.profile_image),
+    role: role,
+    status: data.status !== undefined ? toBoolean(data.status) : true,
+    last_login: '',
+    created_at: now,
+    updated_at: now
+  };
+  appendRowObject(CONFIG.SHEETS.USERS, record);
+  return ok('User created successfully', sanitizeUser(record));
+}
+
+function handleUserUpdate(data, authUser) {
+  const userId = data.user_id;
+  if (!userId) throw new ApiError('user_id is required', 'VALIDATION_ERROR');
+  const found = findRowByField(CONFIG.SHEETS.USERS, 'user_id', userId);
+  if (!found) throw new ApiError('User not found', 'NOT_FOUND');
+
+  // Managers cannot modify Admin accounts
+  if (authUser && authUser.role === 'Manager' && found.data.role === 'Admin') {
+    throw new ApiError('Managers cannot edit Admin accounts.', 'FORBIDDEN');
+  }
+  const newRole = data.role !== undefined ? str(data.role) : found.data.role;
+  if (CONFIG.ROLES.indexOf(newRole) === -1) throw new ApiError('Invalid role', 'VALIDATION_ERROR');
+  if (authUser && authUser.role === 'Manager' && newRole === 'Admin') {
+    throw new ApiError('Managers cannot promote users to Admin.', 'FORBIDDEN');
+  }
+
+  const newUsername = data.username !== undefined ? str(data.username).toLowerCase() : found.data.username;
+  const newEmail = data.email !== undefined ? str(data.email).toLowerCase() : found.data.email;
+
+  const users = readAllRows(CONFIG.SHEETS.USERS);
+  const dup = users.find(function (u) {
+    return String(u.user_id) !== String(userId) && (
+      str(u.username).toLowerCase() === newUsername ||
+      (newEmail && str(u.email).toLowerCase() === newEmail)
+    );
+  });
+  if (dup) throw new ApiError('Username or email already in use by another user.', 'DUPLICATE_RECORD');
+
+  const updated = Object.assign({}, found.data, {
+    name: data.name !== undefined ? str(data.name) : found.data.name,
+    email: newEmail,
+    mobile_number: data.mobile_number !== undefined ? cleanMobile(data.mobile_number) : found.data.mobile_number,
+    username: newUsername,
+    profile_image: data.profile_image !== undefined ? str(data.profile_image) : found.data.profile_image,
+    role: newRole,
+    status: data.status !== undefined ? toBoolean(data.status) : found.data.status,
+    updated_at: nowIso()
+  });
+
+  if (data.password && String(data.password).length >= 6) {
+    updated.password = hashPassword(String(data.password));
+  }
+
+  updateRowObject(CONFIG.SHEETS.USERS, found.rowNumber, updated);
+  return ok('User updated successfully', sanitizeUser(updated));
+}
+
+function handleUserResetPassword(data, authUser) {
+  const userId = data.user_id;
+  const newPassword = String(data.new_password || data.password || '');
+  if (!userId) throw new ApiError('user_id is required', 'VALIDATION_ERROR');
+  if (newPassword.length < 6) throw new ApiError('New password must be at least 6 characters.', 'VALIDATION_ERROR');
+  const found = findRowByField(CONFIG.SHEETS.USERS, 'user_id', userId);
+  if (!found) throw new ApiError('User not found', 'NOT_FOUND');
+
+  if (authUser && authUser.role === 'Manager' && found.data.role === 'Admin') {
+    throw new ApiError('Managers cannot reset Admin passwords.', 'FORBIDDEN');
+  }
+
+  const updated = Object.assign({}, found.data, {
+    password: hashPassword(newPassword),
+    updated_at: nowIso()
+  });
+  updateRowObject(CONFIG.SHEETS.USERS, found.rowNumber, updated);
+  return ok('Password reset successfully', { user_id: userId });
+}
+
+function handleUserDelete(data, authUser) {
+  const userId = data.user_id;
+  if (!userId) throw new ApiError('user_id is required', 'VALIDATION_ERROR');
+  if (authUser && String(authUser.user_id) === String(userId)) {
+    throw new ApiError('You cannot deactivate your own account.', 'VALIDATION_ERROR');
+  }
+  const found = findRowByField(CONFIG.SHEETS.USERS, 'user_id', userId);
+  if (!found) throw new ApiError('User not found', 'NOT_FOUND');
+
+  const updated = Object.assign({}, found.data, { status: false, updated_at: nowIso() });
+  updateRowObject(CONFIG.SHEETS.USERS, found.rowNumber, updated);
+  return ok('User deactivated successfully', sanitizeUser(updated));
+}
+
+function handleUserGetAll() {
+  const users = readAllRows(CONFIG.SHEETS.USERS).map(sanitizeUser);
+  return ok('Users fetched successfully', users);
+}
+
+function handleUserGetById(data, authUser) {
+  const userId = data.user_id;
+  if (!userId) throw new ApiError('user_id is required', 'VALIDATION_ERROR');
+  if (authUser && authUser.role === 'Staff' && String(authUser.user_id) !== String(userId)) {
+    throw new ApiError('Forbidden', 'FORBIDDEN');
+  }
+  const found = findRowByField(CONFIG.SHEETS.USERS, 'user_id', userId);
+  if (!found) throw new ApiError('User not found', 'NOT_FOUND');
+  return ok('User fetched successfully', sanitizeUser(found.data));
+}
+
+/* ============================
+ * 15. DASHBOARD ANALYTICS
+ * ============================ */
+function handleDashboardSummary(data) {
+  const startDate = data.start_date || '';
+  const endDate = data.end_date || '';
+
+  const clients = readAllRows(CONFIG.SHEETS.CLIENTS);
+  const products = readAllRows(CONFIG.SHEETS.PRODUCTS);
+  const allOrders = readAllRows(CONFIG.SHEETS.ORDERS);
+  const allItems = readAllRows(CONFIG.SHEETS.ORDER_ITEMS);
+  const allPayments = readAllRows(CONFIG.SHEETS.PAYMENTS);
+
+  const productMap = {};
+  products.forEach(function (p) { productMap[String(p.product_id)] = p; });
+  const clientMap = {};
+  clients.forEach(function (c) { clientMap[String(c.client_id)] = c; });
+
+  const filteredOrders = allOrders.filter(function (o) {
+    return isInDateRange(o.order_date, startDate, endDate);
+  });
+  const activeOrders = filteredOrders.filter(function (o) {
+    return o.order_status !== 'Cancelled';
+  });
+  const activeOrderIdSet = {};
+  activeOrders.forEach(function (o) { activeOrderIdSet[String(o.order_id)] = true; });
+
+  const filteredPayments = allPayments.filter(function (p) {
+    return isInDateRange(p.payment_date, startDate, endDate);
+  });
+
+  const totalRevenue = roundMoney(activeOrders.reduce(function (s, o) {
+    return s + toNumber(o.grand_total, 0);
+  }, 0));
+  const totalPaymentsReceived = roundMoney(filteredPayments.reduce(function (s, p) {
+    return s + toNumber(p.amount, 0);
+  }, 0));
+  const totalPendingInRange = roundMoney(activeOrders.reduce(function (s, o) {
+    return s + toNumber(o.pending_amount, 0);
+  }, 0));
+
+  // Overall lifetime pending across non-cancelled orders
+  const overallPending = roundMoney(allOrders.filter(function (o) {
+    return o.order_status !== 'Cancelled';
+  }).reduce(function (s, o) {
+    return s + toNumber(o.pending_amount, 0);
+  }, 0));
+
+  // Estimated gross profit from order items
+  let estimatedGrossProfit = 0;
+  const prodStats = {};
+  allItems.forEach(function (it) {
+    if (!activeOrderIdSet[String(it.order_id)]) return;
+    const p = productMap[String(it.product_id)];
+    const qty = toNumber(it.quantity, 0);
+    const rev = toNumber(it.total_price, 0);
+    const cost = p ? qty * toNumber(p.purchase_price, 0) : 0;
+    const profit = rev - cost;
+    estimatedGrossProfit += profit;
+
+    const k = String(it.product_id);
+    if (!prodStats[k]) {
+      prodStats[k] = {
+        product_id: it.product_id,
+        product_name: p ? p.product_name : 'Unknown Product',
+        product_code: p ? p.product_code : '',
+        category: p ? p.category : '',
+        quantity_sold: 0,
+        revenue: 0,
+        estimated_profit: 0
+      };
+    }
+    prodStats[k].quantity_sold = roundMoney(prodStats[k].quantity_sold + qty);
+    prodStats[k].revenue = roundMoney(prodStats[k].revenue + rev);
+    prodStats[k].estimated_profit = roundMoney(prodStats[k].estimated_profit + profit);
+  });
+  estimatedGrossProfit = roundMoney(estimatedGrossProfit);
+
+  // Today / overdue deliveries
+  const todayStr = todayDateStr();
+  const todaysDeliveries = allOrders.filter(function (o) {
+    return o.order_status !== 'Cancelled' && o.order_status !== 'Delivered' &&
+      str(o.delivery_date).slice(0, 10) === todayStr;
+  }).map(function (o) {
+    const c = clientMap[String(o.client_id)];
+    return {
+      order_id: o.order_id,
+      order_number: o.order_number,
+      client_name: c ? c.shop_name : 'Unknown',
+      area: c ? c.area : '',
+      delivery_date: o.delivery_date,
+      grand_total: o.grand_total
+    };
+  });
+
+  const overdueDeliveries = allOrders.filter(function (o) {
+    const dStr = str(o.delivery_date).slice(0, 10);
+    return o.order_status !== 'Cancelled' && o.order_status !== 'Delivered' &&
+      dStr && dStr < todayStr;
+  }).map(function (o) {
+    const c = clientMap[String(o.client_id)];
+    return {
+      order_id: o.order_id,
+      order_number: o.order_number,
+      client_name: c ? c.shop_name : 'Unknown',
+      area: c ? c.area : '',
+      delivery_date: o.delivery_date,
+      grand_total: o.grand_total
+    };
+  });
+
+  const lowStockProducts = products.filter(function (p) {
+    return toBoolean(p.status) && toNumber(p.stock_quantity, 0) > 0 && toNumber(p.stock_quantity, 0) <= toNumber(p.minimum_stock, 0);
+  });
+  const outOfStockProducts = products.filter(function (p) {
+    return toBoolean(p.status) && toNumber(p.stock_quantity, 0) <= 0;
+  });
+
+  const pendingClients = clients
+    .filter(function (c) { return toNumber(c.pending_amount, 0) > 0; })
+    .sort(function (a, b) { return toNumber(b.pending_amount, 0) - toNumber(a.pending_amount, 0); });
+
+  const topClientsByRevenue = clients
+    .slice()
+    .sort(function (a, b) { return toNumber(b.total_amount, 0) - toNumber(a.total_amount, 0); })
+    .slice(0, 5);
+
+  const recentClients = clients
+    .slice()
+    .sort(function (a, b) { return str(b.created_at).localeCompare(str(a.created_at)); })
+    .slice(0, 5);
+
+  const productStatList = Object.keys(prodStats).map(function (k) { return prodStats[k]; });
+  const topSellingProducts = productStatList.slice().sort(function (a, b) { return b.quantity_sold - a.quantity_sold; }).slice(0, 5);
+  const topRevenueProducts = productStatList.slice().sort(function (a, b) { return b.revenue - a.revenue; }).slice(0, 5);
+  const topProfitProducts = productStatList.slice().sort(function (a, b) { return b.estimated_profit - a.estimated_profit; }).slice(0, 5);
+
+  return ok('Dashboard summary fetched', {
+    cards: {
+      total_clients: clients.length,
+      active_clients: clients.filter(function (c) { return toBoolean(c.status); }).length,
+      total_products: products.length,
+      active_products: products.filter(function (p) { return toBoolean(p.status); }).length,
+      total_orders: activeOrders.length,
+      cancelled_orders: filteredOrders.length - activeOrders.length,
+      total_revenue: totalRevenue,
+      total_payments_received: totalPaymentsReceived,
+      total_pending_amount: (startDate || endDate) ? totalPendingInRange : overallPending,
+      lifetime_pending_amount: overallPending,
+      estimated_gross_profit: estimatedGrossProfit
+    },
+    alerts: {
+      todays_deliveries: todaysDeliveries,
+      overdue_deliveries: overdueDeliveries,
+      pending_clients: pendingClients.slice(0, 10),
+      pending_clients_count: pendingClients.length,
+      low_stock_products: lowStockProducts,
+      out_of_stock_products: outOfStockProducts
+    },
+    rankings: {
+      top_selling_products: topSellingProducts,
+      top_revenue_products: topRevenueProducts,
+      top_profit_products: topProfitProducts,
+      top_purchasing_clients: topClientsByRevenue,
+      highest_pending_clients: pendingClients.slice(0, 5),
+      recent_clients: recentClients
+    }
+  });
+}
+
+function handleDashboardMonthlyAnalytics(data) {
+  const startDate = data.start_date || '';
+  const endDate = data.end_date || '';
+
+  const orders = readAllRows(CONFIG.SHEETS.ORDERS).filter(function (o) {
+    return o.order_status !== 'Cancelled' && isInDateRange(o.order_date, startDate, endDate);
+  });
+  const payments = readAllRows(CONFIG.SHEETS.PAYMENTS).filter(function (p) {
+    return isInDateRange(p.payment_date, startDate, endDate);
+  });
+  const items = readAllRows(CONFIG.SHEETS.ORDER_ITEMS);
+  const products = readAllRows(CONFIG.SHEETS.PRODUCTS);
+  const prodMap = {};
+  products.forEach(function (p) { prodMap[String(p.product_id)] = p; });
+
+  const orderMonthMap = {};
+  const buckets = {};
+  function getBucket(ym) {
+    if (!buckets[ym]) {
+      buckets[ym] = {
+        month: ym,
+        revenue: 0,
+        payments: 0,
+        pending: 0,
+        orders: 0,
+        estimated_profit: 0
+      };
+    }
+    return buckets[ym];
+  }
+
+  orders.forEach(function (o) {
+    const d = parseDateSafe(o.order_date);
+    if (!d) return;
+    const ym = Utilities.formatDate(d, Session.getScriptTimeZone(), 'yyyy-MM');
+    orderMonthMap[String(o.order_id)] = ym;
+    const b = getBucket(ym);
+    b.revenue = roundMoney(b.revenue + toNumber(o.grand_total, 0));
+    b.pending = roundMoney(b.pending + toNumber(o.pending_amount, 0));
+    b.orders += 1;
+  });
+
+  payments.forEach(function (p) {
+    const d = parseDateSafe(p.payment_date);
+    if (!d) return;
+    const ym = Utilities.formatDate(d, Session.getScriptTimeZone(), 'yyyy-MM');
+    const b = getBucket(ym);
+    b.payments = roundMoney(b.payments + toNumber(p.amount, 0));
+  });
+
+  items.forEach(function (it) {
+    const ym = orderMonthMap[String(it.order_id)];
+    if (!ym) return;
+    const p = prodMap[String(it.product_id)];
+    const qty = toNumber(it.quantity, 0);
+    const rev = toNumber(it.total_price, 0);
+    const cost = p ? qty * toNumber(p.purchase_price, 0) : 0;
+    const b = getBucket(ym);
+    b.estimated_profit = roundMoney(b.estimated_profit + (rev - cost));
+  });
+
+  const series = Object.keys(buckets).sort().map(function (k) { return buckets[k]; });
+  return ok('Monthly analytics fetched', series);
+}
+
+function handleDashboardAreaAnalytics(data) {
+  const startDate = data.start_date || '';
+  const endDate = data.end_date || '';
+
+  const clients = readAllRows(CONFIG.SHEETS.CLIENTS);
+  const orders = readAllRows(CONFIG.SHEETS.ORDERS).filter(function (o) {
+    return o.order_status !== 'Cancelled' && isInDateRange(o.order_date, startDate, endDate);
+  });
+
+  const clientMap = {};
+  const areas = {};
+  function getArea(name) {
+    const label = str(name) || 'Unspecified';
+    if (!areas[label]) {
+      areas[label] = { area: label, clients: 0, orders: 0, revenue: 0, pending: 0 };
+    }
+    return areas[label];
+  }
+
+  clients.forEach(function (c) {
+    clientMap[String(c.client_id)] = c;
+    const a = getArea(c.area);
+    a.clients += 1;
+    if (!startDate && !endDate) {
+      a.pending = roundMoney(a.pending + toNumber(c.pending_amount, 0));
+    }
+  });
+
+  orders.forEach(function (o) {
+    const c = clientMap[String(o.client_id)];
+    const a = getArea(c ? c.area : 'Unspecified');
+    a.orders += 1;
+    a.revenue = roundMoney(a.revenue + toNumber(o.grand_total, 0));
+    if (startDate || endDate) {
+      a.pending = roundMoney(a.pending + toNumber(o.pending_amount, 0));
+    }
+  });
+
+  const list = Object.keys(areas).map(function (k) { return areas[k]; })
+    .sort(function (a, b) { return b.revenue - a.revenue; });
+  return ok('Area analytics fetched', list);
+}
+
+/* ============================
+ * 16. GOOGLE DRIVE IMAGES
+ * ============================ */
+function getOrCreateSubfolder(parentFolder, name) {
+  const iter = parentFolder.getFoldersByName(name);
+  if (iter.hasNext()) return iter.next();
+  return parentFolder.createFolder(name);
+}
+
+function ensureDriveFolders() {
+  const props = PropertiesService.getScriptProperties();
+
+  let rootId = props.getProperty('DRIVE_ROOT_FOLDER_ID') ||
+    (CONFIG.DRIVE_ROOT_FOLDER_ID !== 'YOUR_DRIVE_ROOT_FOLDER_ID' ? CONFIG.DRIVE_ROOT_FOLDER_ID : '');
+  let rootFolder;
+  if (rootId) {
+    rootFolder = DriveApp.getFolderById(rootId);
+  } else {
+    const iter = DriveApp.getFoldersByName('Vardhini_Creta');
+    rootFolder = iter.hasNext() ? iter.next() : DriveApp.createFolder('Vardhini_Creta');
+    rootId = rootFolder.getId();
+  }
+  props.setProperty('DRIVE_ROOT_FOLDER_ID', rootId);
+
+  function resolveChild(propKey, configVal, placeholder, folderName) {
+    let cid = props.getProperty(propKey) || (configVal && configVal !== placeholder ? configVal : '');
+    let folder;
+    if (cid) {
+      folder = DriveApp.getFolderById(cid);
+    } else {
+      folder = getOrCreateSubfolder(rootFolder, folderName);
+      cid = folder.getId();
+    }
+    props.setProperty(propKey, cid);
+    return cid;
+  }
+
+  return {
+    root: rootId,
+    clients: resolveChild('DRIVE_CLIENTS_FOLDER_ID', CONFIG.DRIVE_CLIENTS_FOLDER_ID, 'YOUR_CLIENTS_FOLDER_ID', 'Clients'),
+    products: resolveChild('DRIVE_PRODUCTS_FOLDER_ID', CONFIG.DRIVE_PRODUCTS_FOLDER_ID, 'YOUR_PRODUCTS_FOLDER_ID', 'Products'),
+    users: resolveChild('DRIVE_USERS_FOLDER_ID', CONFIG.DRIVE_USERS_FOLDER_ID, 'YOUR_USERS_FOLDER_ID', 'Users')
+  };
+}
+
+function getDriveFolderForCategory(category) {
+  const folders = ensureDriveFolders();
+  const cat = str(category).toLowerCase();
+  if (cat === 'clients' || cat === 'client' || cat === 'shop' || cat === 'owner') {
+    return DriveApp.getFolderById(folders.clients);
+  }
+  if (cat === 'users' || cat === 'user' || cat === 'profile') {
+    return DriveApp.getFolderById(folders.users);
+  }
+  return DriveApp.getFolderById(folders.products);
+}
+
+function extractDriveFileId(urlOrId) {
+  const s = str(urlOrId);
+  if (!s) return '';
+  if (/^[a-zA-Z0-9_-]{20,}$/.test(s)) return s;
+  const matchId = s.match(/[?&]id=([a-zA-Z0-9_-]+)/);
+  if (matchId) return matchId[1];
+  const matchPath = s.match(/\/d\/([a-zA-Z0-9_-]+)/);
+  if (matchPath) return matchPath[1];
+  return '';
+}
+
+function handleImageUpload(data) {
+  const category = str(data.category || 'products');
+  const fileNameRaw = str(data.file_name || ('image_' + Date.now() + '.jpg'));
+  const fileName = fileNameRaw.replace(/[^a-zA-Z0-9._-]/g, '_');
+  let mimeType = str(data.mime_type || 'image/jpeg').toLowerCase();
+  let base64Data = String(data.base64_data || '');
+
+  if (!base64Data) throw new ApiError('No image data provided.', 'VALIDATION_ERROR');
+
+  // Strip data URL prefix if included
+  if (base64Data.indexOf('data:') === 0 && base64Data.indexOf(',') !== -1) {
+    const header = base64Data.slice(5, base64Data.indexOf(','));
+    const mimeFromHeader = header.split(';')[0];
+    if (mimeFromHeader) mimeType = mimeFromHeader.toLowerCase();
+    base64Data = base64Data.slice(base64Data.indexOf(',') + 1);
+  }
+
+  if (CONFIG.ALLOWED_IMAGE_TYPES.indexOf(mimeType) === -1) {
+    throw new ApiError('Unsupported image type. Allowed: JPEG, PNG, WebP.', 'VALIDATION_ERROR');
+  }
+
+  let decodedBytes;
+  try {
+    decodedBytes = Utilities.base64Decode(base64Data);
+  } catch (e) {
+    throw new ApiError('Invalid Base64 image data.', 'VALIDATION_ERROR');
+  }
+
+  if (decodedBytes.length > CONFIG.MAX_IMAGE_BYTES) {
+    throw new ApiError('Image exceeds maximum allowed size (2 MB after compression).', 'FILE_TOO_LARGE');
+  }
+
+  const folder = getDriveFolderForCategory(category);
+  const blob = Utilities.newBlob(decodedBytes, mimeType, fileName);
+  const file = folder.createFile(blob);
+
+  // Configure link sharing so thumbnails load in the web app
+  file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+
+  const fileId = file.getId();
+  const thumbnailUrl = 'https://drive.google.com/thumbnail?id=' + fileId + '&sz=w1000';
+  const viewUrl = 'https://drive.google.com/file/d/' + fileId + '/view?usp=drivesdk';
+
+  return ok('Image uploaded successfully', {
+    file_id: fileId,
+    file_name: file.getName(),
+    category: category,
+    url: thumbnailUrl,
+    thumbnail_url: thumbnailUrl,
+    view_url: viewUrl
+  });
+}
+
+function handleImageDelete(data) {
+  const fileId = extractDriveFileId(data.file_id || data.url);
+  if (!fileId) throw new ApiError('Valid Drive file_id or URL is required.', 'VALIDATION_ERROR');
+  try {
+    const file = DriveApp.getFileById(fileId);
+    file.setTrashed(true);
+    return ok('Image deleted successfully', { file_id: fileId });
+  } catch (e) {
+    throw new ApiError('Unable to delete image from Google Drive.', 'DRIVE_ERROR');
+  }
+}

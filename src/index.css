@@ -1,0 +1,134 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --color-brand-50: #fdf4f1;
+  --color-brand-100: #fae5de;
+  --color-brand-200: #f5ccbe;
+  --color-brand-300: #eca790;
+  --color-brand-400: #e07a5f;
+  --color-brand-500: #c2593a;
+  --color-brand-600: #a6462b;
+  --color-brand-700: #873722;
+  --color-brand-800: #6e2f20;
+  --color-brand-900: #5a2a1e;
+
+  --color-sage-50: #f2f7f5;
+  --color-sage-100: #dfece6;
+  --color-sage-500: #3d7a64;
+  --color-sage-600: #2f614f;
+
+  --color-sand-50: #faf6f2;
+  --color-sand-100: #f3ece4;
+  --color-sand-200: #e8ddd1;
+  --color-sand-300: #d9c9b8;
+  --color-sand-700: #574c43;
+  --color-sand-900: #1f1b18;
+
+  --font-sans: "Plus Jakarta Sans", "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    min-width: 320px;
+    min-height: 100%;
+    margin: 0;
+  }
+
+  body {
+    @apply bg-sand-50 text-sand-900 antialiased transition-colors duration-200;
+    @apply dark:bg-[#141210] dark:text-[#f5efe8];
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+
+  * {
+    @apply border-sand-200 dark:border-[#2e2924];
+  }
+}
+
+/* Branded Shimmer Loading */
+@keyframes vc-shimmer {
+  0% {
+    background-position: -200% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
+}
+
+.skeleton-shimmer {
+  background: linear-gradient(
+    90deg,
+    rgba(232, 221, 209, 0.55) 25%,
+    rgba(250, 246, 242, 0.95) 50%,
+    rgba(232, 221, 209, 0.55) 75%
+  );
+  background-size: 200% 100%;
+  animation: vc-shimmer 1.4s ease-in-out infinite;
+}
+
+.dark .skeleton-shimmer {
+  background: linear-gradient(
+    90deg,
+    rgba(46, 41, 36, 0.7) 25%,
+    rgba(66, 59, 52, 0.95) 50%,
+    rgba(46, 41, 36, 0.7) 75%
+  );
+  background-size: 200% 100%;
+  animation: vc-shimmer 1.4s ease-in-out infinite;
+}
+
+/* Top global progress bar */
+@keyframes vc-progress {
+  0% {
+    transform: translateX(-100%);
+  }
+  50% {
+    transform: translateX(0%);
+  }
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+.top-progress-bar {
+  animation: vc-progress 1.25s ease-in-out infinite;
+}
+
+/* Safe area padding for mobile bottom nav */
+.pb-safe {
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+}
+
+/* Custom subtle scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  @apply bg-sand-300/70 dark:bg-[#3a332d] rounded-full;
+}
+
+/* Print Styles for Receipts & Statements */
+@media print {
+  .no-print {
+    display: none !important;
+  }
+  body {
+    background: #fff !important;
+    color: #000 !important;
+  }
+  .print-area {
+    box-shadow: none !important;
+    border: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    max-width: 100% !important;
+  }
+}

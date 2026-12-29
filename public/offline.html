@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Offline – Vardhini Creta</title>
+    <style>
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-family: system-ui, -apple-system, sans-serif;
+        background: #faf6f2;
+        color: #1f1b18;
+        padding: 24px;
+      }
+      .card {
+        max-width: 400px;
+        background: #fff;
+        border: 1px solid #ece3da;
+        border-radius: 20px;
+        padding: 32px;
+        text-align: center;
+        box-shadow: 0 12px 32px rgba(31, 27, 24, 0.06);
+      }
+      h1 { margin: 16px 0 8px; font-size: 1.4rem; }
+      p { margin: 0 0 24px; color: #665d55; line-height: 1.5; font-size: 0.95rem; }
+      button {
+        border: none;
+        background: #c2593a;
+        color: #fff;
+        padding: 12px 24px;
+        border-radius: 12px;
+        font-weight: 600;
+        cursor: pointer;
+        font-size: 0.95rem;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="card">
+      <svg xmlns="http://www.w3.org/2000/svg" width="56" height="56" viewBox="0 0 192 192">
+        <rect width="192" height="192" rx="44" fill="#c2593a"/>
+        <path d="M56 64 L82 130 L96 96 L110 130 L136 64" stroke="#fff" stroke-width="14" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+      </svg>
+      <h1>You are currently offline</h1>
+      <p>Vardhini Creta cannot reach the server right now. Check your internet connection and retry.</p>
+      <button onclick="window.location.reload()">Try Again</button>
+    </div>
+  </body>
+</html>
